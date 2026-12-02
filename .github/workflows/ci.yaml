@@ -3189,6 +3189,220 @@ jobs:
           kubectl delete firebirdcluster azarch --wait=false
           kubectl delete deployment azurite --wait=false
 
+      - name: Verify backups, retention, the journal archive, point-in-time recovery and bootstrap on Google Cloud Storage
+        # one job writes to the real bucket: the repository's GCS_CI_KEY secret (a service account's
+        # JSON key, Storage Object Admin on the bucket) and GCS_CI_BUCKET variable. Without them (a
+        # pull request from a fork) the step says so and passes; the uploads stay untested there
+        if: matrix.track.id == 'extended' && matrix.firebird.image == ''
+        env:
+          GCS_CI_KEY: ${{ secrets.GCS_CI_KEY }}
+          GCS_CI_BUCKET: ${{ vars.GCS_CI_BUCKET }}
+        run: |
+          # docs/object-stores.md: GCS uploads go through its XML API, which fake-gcs-server does
+          # not take, so the step above only reads from GCS. This one writes to Google Cloud
+          # Storage itself, every object under ci/<run>-<attempt>/ (the next step deletes them)
+          if [ -z "$GCS_CI_KEY" ] || [ -z "$GCS_CI_BUCKET" ]; then
+            echo "::warning title=GCS not tested::the GCS_CI_KEY secret or the GCS_CI_BUCKET variable is not available to this run (a pull request from a fork, or not configured): GCS uploads were not tested"
+            exit 0
+          fi
+          BUCKET="${GCS_CI_BUCKET#gs://}"; BUCKET="${BUCKET%/}"
+          P="ci/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          KEY="$RUNNER_TEMP/gcs-key.json"
+          (umask 077; printf '%s' "$GCS_CI_KEY" > "$KEY")
+          python3 -I -c 'import json, sys; k = json.load(open(sys.argv[1])); assert k.get("type") == "service_account" and k.get("private_key"), "GCS_CI_KEY is not a service account JSON key"; print("service account:", k.get("client_email"))' "$KEY"
+          # the runner's own client, for what the operator does not do: seeding, listing, cleanup
+          python3 -m venv "$RUNNER_TEMP/gcs-venv"
+          "$RUNNER_TEMP/gcs-venv/bin/pip" install -q --disable-pip-version-check google-cloud-storage
+          cat > "$RUNNER_TEMP/gcs.py" <<'PY'
+          import os, sys
+          from google.cloud import storage
+          client = storage.Client.from_service_account_json(os.environ['GCS_KEY_FILE'])
+          bucket = client.bucket(os.environ['GCS_BUCKET'])
+          cmd, name = sys.argv[1], sys.argv[2]
+          if cmd == 'ls':
+              for b in client.list_blobs(bucket, prefix=name):
+                  print(b.name)
+          elif cmd == 'put':
+              bucket.blob(name).upload_from_string(sys.argv[3].encode())
+          elif cmd == 'rm':
+              # only a run's own prefix, never the bucket
+              assert name.startswith('ci/') and len(name) > len('ci/'), name
+              blobs = list(client.list_blobs(bucket, prefix=name + '/'))
+              for b in blobs:
+                  b.delete()
+              print(f'deleted {len(blobs)} objects under gs://{bucket.name}/{name}/')
+          PY
+          gcs() { GCS_KEY_FILE="$KEY" GCS_BUCKET="$BUCKET" "$RUNNER_TEMP/gcs-venv/bin/python" -I "$RUNNER_TEMP/gcs.py" "$@"; }
+          # the key reaches the bucket before anything else depends on it
+          gcs put "$P/probe" ok
+          listed=$(gcs ls "$P/")
+          grep -qx "$P/probe" <<<"$listed" || { echo "the probe object was not listed in gs://$BUCKET/$P/"; exit 1; }
+          echo "gs://$BUCKET/$P/ is writable"
+          kubectl create secret generic gcs-real --from-file=APPLICATION_CREDENTIALS="$KEY"
+          G="{ bucket: \"$BUCKET\", secretRef: { name: gcs-real }"
+          DB_DIR=/var/lib/firebird/data
+          DB=$DB_DIR/mydb.fdb
+          wait_phase() {
+            for _ in $(seq 1 60); do
+              phase=$(kubectl get "$1" "$2" -o jsonpath='{.status.phase}')
+              [ "$phase" = "$3" ] && return 0
+              [ "$phase" = Failed ] && break
+              sleep 5
+            done
+            kubectl get "$1" "$2" -o yaml; kubectl logs "job/$4" --all-containers || true; return 1
+          }
+          sql() { kubectl exec "$1" -c firebird -- bash -c "echo \"$3\" | isql -q localhost:$2" 2>&1; }
+          rows() { sql "$1" "$2" "select 'rows=' || count(*) from t;" | sed -n 's/.*rows=\([0-9]*\).*/\1/p'; }
+          kubectl apply -f - <<EOF
+          apiVersion: firebird.cloudnative-firebird.io/v1
+          kind: FirebirdCluster
+          metadata:
+            name: gcsr
+          spec:
+            instances: 1
+            storage:
+              size: 1Gi
+            replication:
+              enabled: true
+              archiveSchedule: "* * * * *"
+              archiveTimeoutSeconds: 3
+              journalArchiveGCS: $G, prefix: "$P/archive" }
+          EOF
+          timeout 300 bash -c 'until kubectl get pod gcsr-0 >/dev/null 2>&1; do sleep 3; done'
+          kubectl wait pod/gcsr-0 --for=condition=Ready --timeout=300s
+          sql gcsr-0 $DB "create table t (id int primary key); commit;" >/dev/null
+          for i in $(seq 1 5); do sql gcsr-0 $DB "insert into t values ($i); commit;" >/dev/null; done
+
+          # a logical and a physical backup, uploaded to GCS
+          kubectl apply -f - <<EOF
+          apiVersion: firebird.cloudnative-firebird.io/v1
+          kind: FirebirdBackup
+          metadata:
+            name: gcsr-logical
+          spec:
+            clusterName: gcsr
+            gcs: $G, prefix: "$P/backups" }
+          ---
+          apiVersion: firebird.cloudnative-firebird.io/v1
+          kind: FirebirdBackup
+          metadata:
+            name: gcsr-base
+          spec:
+            clusterName: gcsr
+            type: physical
+            level: 0
+            gcs: $G, prefix: "$P/backups" }
+          EOF
+          wait_phase firebirdbackup gcsr-logical Completed backup-gcsr-logical
+          wait_phase firebirdbackup gcsr-base Completed backup-gcsr-base
+          location=$(kubectl get firebirdbackup gcsr-logical -o jsonpath={.status.location})
+          [ "$location" = "gs://$BUCKET/$P/backups/backup-gcsr-logical.fbk" ] || { echo "location: $location"; exit 1; }
+          listed=$(gcs ls "$P/backups/")
+          echo "$listed"
+          grep -qx "$P/backups/backup-gcsr-logical.fbk" <<<"$listed"
+          grep -qx "$P/backups/nbackup-l0-gcsr-base.nbk" <<<"$listed"
+          echo "both backups were uploaded to GCS"
+
+          # restored from GCS into a new database file
+          kubectl apply -f - <<'EOF'
+          apiVersion: firebird.cloudnative-firebird.io/v1
+          kind: FirebirdRestore
+          metadata:
+            name: gcsr-logical
+          spec:
+            clusterName: gcsr
+            backupName: gcsr-logical
+          EOF
+          wait_phase firebirdrestore gcsr-logical Completed restore-gcsr-logical
+          [ "$(rows gcsr-0 $DB_DIR/restore-gcsr-logical.fdb)" = 5 ]
+
+          # retention: an expired backup of the series (its time is in its name) is deleted after
+          # the next one is uploaded
+          gcs put "$P/sched/backup-gcsr-sched-20200101T000000Z.fbk" old
+          kubectl apply -f - <<EOF
+          apiVersion: firebird.cloudnative-firebird.io/v1
+          kind: FirebirdScheduledBackup
+          metadata:
+            name: gcsr-sched
+          spec:
+            clusterName: gcsr
+            schedule: "0 0 1 1 *"
+            retentionPolicy: 7d
+            gcs: $G, prefix: "$P/sched" }
+          EOF
+          timeout 120 bash -c 'until kubectl get cronjob sched-backup-gcsr-sched >/dev/null 2>&1; do sleep 3; done'
+          kubectl create job gcsr-sched-now --from=cronjob/sched-backup-gcsr-sched
+          kubectl wait job/gcsr-sched-now --for=condition=Complete --timeout=300s || { kubectl logs job/gcsr-sched-now --all-containers; exit 1; }
+          kubectl logs job/gcsr-sched-now --all-containers | grep 'retention: deleted backup-gcsr-sched-20200101T000000Z.fbk'
+          listed=$(gcs ls "$P/sched/")
+          echo "$listed"
+          if grep -q 20200101T000000Z <<<"$listed"; then echo "the expired backup was kept"; exit 1; fi
+          grep -Eqx "$P/sched/backup-gcsr-sched-[0-9]{8}T[0-9]{6}Z[.]fbk" <<<"$listed"
+          echo "retention deleted the expired backup in GCS and kept the new one"
+
+          # the journal archive: rows before and after the target, every archived segment uploaded
+          for i in $(seq 6 10); do sql gcsr-0 $DB "insert into t values ($i); commit;" >/dev/null; done
+          # the archive timeout closes their segment within seconds: the target is after it
+          sleep 10
+          target=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          sleep 5
+          for i in $(seq 11 15); do sql gcsr-0 $DB "insert into t values ($i); commit;" >/dev/null; done
+          sleep 10
+          last=$(kubectl exec gcsr-0 -c firebird -- ls $DB_DIR/replication/archive | sed -n 's/.*\.journal-0*\([0-9][0-9]*\)$/\1/p' | sort -n | tail -n 1)
+          echo "the primary archived up to segment $last"
+          for _ in $(seq 1 30); do
+            listed=$(gcs ls "$P/archive/journals/")
+            grep -Eq "\.journal-0*$last\$" <<<"$listed" && break
+            sleep 10
+          done
+          echo "$listed" | tail -5
+          grep -Eq "\.journal-0*$last\$" <<<"$listed" \
+            || { kubectl get jobs; kubectl logs -l app.kubernetes.io/component=journal-archive --all-containers --tail=30 || true; exit 1; }
+          timeout 180 bash -c 'until [ -z "$(kubectl get pods -l firebird.cloudnative-firebird.io/cluster=gcsr,app.kubernetes.io/component=journal-archive --field-selector=status.phase!=Succeeded,status.phase!=Failed -o name)" ]; do sleep 3; done'
+          # recovered to the target from the base backup and the journals in GCS: the rows before it only
+          kubectl apply -f - <<EOF
+          apiVersion: firebird.cloudnative-firebird.io/v1
+          kind: FirebirdRestore
+          metadata:
+            name: gcsr-pitr
+          spec:
+            clusterName: gcsr
+            backupName: gcsr-base
+            restoreType: physical
+            targetDatabase: gcsr-pitr.fdb
+            pointInTime:
+              targetTime: "$target"
+          EOF
+          timeout 600 bash -c 'until [ "$(kubectl get firebirdrestore gcsr-pitr -o jsonpath={.status.phase})" = Completed ]; do
+            [ "$(kubectl get firebirdrestore gcsr-pitr -o jsonpath={.status.phase})" = Failed ] && exit 1; sleep 5; done' \
+            || { kubectl get firebirdrestore gcsr-pitr -o jsonpath='{.status}'; echo; kubectl logs job/restore-gcsr-pitr --all-containers --tail=60 || true; exit 1; }
+          got=$(rows gcsr-0 $DB_DIR/gcsr-pitr.fdb)
+          [ "$got" = 10 ] || { echo "gcsr-pitr.fdb has $got rows, expected 10 (the target $target)"; kubectl logs job/restore-gcsr-pitr --all-containers --tail=60 || true; exit 1; }
+          echo "recovered to $target from the journal archive in GCS: 10 rows"
+
+          # a new cluster bootstrapped from the logical backup in GCS
+          kubectl apply -f - <<EOF
+          apiVersion: firebird.cloudnative-firebird.io/v1
+          kind: FirebirdCluster
+          metadata:
+            name: gcsr-boot
+          spec:
+            instances: 1
+            storage:
+              size: 1Gi
+            bootstrap:
+              recovery:
+                sourcePath: backup-gcsr-logical.fbk
+                gcs: $G, prefix: "$P/backups" }
+          EOF
+          timeout 300 bash -c 'until kubectl get pod gcsr-boot-0 >/dev/null 2>&1; do sleep 3; done'
+          kubectl wait pod/gcsr-boot-0 --for=condition=Ready --timeout=300s \
+            || { kubectl describe pod gcsr-boot-0 | tail -30; kubectl logs gcsr-boot-0 -c bootstrap-download || true; exit 1; }
+          [ "$(rows gcsr-boot-0 $DB)" = 5 ]
+          echo "bootstrapped from GCS: 5 rows"
+          kubectl delete firebirdcluster gcsr gcsr-boot --wait=false
+          kubectl delete firebirdscheduledbackup gcsr-sched --wait=false
+
       - name: Verify volume snapshot backups and a cluster bootstrapped from one
         if: matrix.track.id == 'extended'
         run: |
@@ -4380,6 +4594,22 @@ jobs:
             --tail=200 || true
           echo "=== Operator pod events ==="
           kubectl get events -n cloudnative-firebird-system || true
+
+      # after the diagnostics above, so a failure's resources are shown first; the bucket's own
+      # lifecycle rule removes what a cancelled run leaves
+      - name: Delete this run's objects from Google Cloud Storage
+        if: always() && matrix.track.id == 'extended' && matrix.firebird.image == ''
+        env:
+          GCS_CI_BUCKET: ${{ vars.GCS_CI_BUCKET }}
+        run: |
+          KEY="$RUNNER_TEMP/gcs-key.json"
+          [ -f "$KEY" ] && [ -f "$RUNNER_TEMP/gcs.py" ] || { echo "nothing was written to GCS"; exit 0; }
+          # nothing archives into the prefix while it is deleted
+          kubectl delete firebirdcluster gcsr gcsr-boot --ignore-not-found --timeout=120s || true
+          kubectl delete cronjob -l firebird.cloudnative-firebird.io/cluster=gcsr --ignore-not-found || true
+          BUCKET="${GCS_CI_BUCKET#gs://}"; BUCKET="${BUCKET%/}"
+          GCS_KEY_FILE="$KEY" GCS_BUCKET="$BUCKET" "$RUNNER_TEMP/gcs-venv/bin/python" -I "$RUNNER_TEMP/gcs.py" rm "ci/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          rm -f "$KEY"
 
   operator-upgrade:
     # the documented upgrade path (README, Upgrading the operator) on every change: a release's

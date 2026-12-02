@@ -222,12 +222,18 @@ is `spec.serviceAccountName`, as for S3's workload identity today.
   credential. For GCS it checks the reads only. `object_store` uploads through GCS's XML API,
   which fake-gcs-server accepts for signed URLs only and storage-testbench does not implement
   for multipart, so the test puts the objects through fake-gcs-server's JSON API. GCS uploads
-  need a real bucket: a CI job with a GCS credential is an open question below.
+  need a real bucket: the kind CI's step below.
 - **Unit tests.** They prove the `aws` client's Jobs are byte-identical, and pin the `agent`
   client's command lines.
 - **The kind CI.** It already runs an S3 server in the cluster. The backup, restore,
   journal-archive, PITR and replica-cluster steps run once with `s3.client: agent` on one
-  track, then against Azurite and fake-gcs-server as their phases land.
+  track, then against Azurite and fake-gcs-server as their phases land. One job of the
+  extended track also writes to a real Google Cloud Storage bucket: a logical and a physical
+  backup, a restore, retention, the journal archive, a point-in-time recovery and a bootstrap,
+  under `ci/<run>-<attempt>/`, deleted at the end. It needs the repository's `GCS_CI_KEY`
+  secret (a service account's JSON key, Storage Object Admin on that bucket) and
+  `GCS_CI_BUCKET` variable; without them (a pull request from a fork) it is skipped with a
+  warning.
 
 ## Phases
 
@@ -277,8 +283,9 @@ Each phase is a release.
 - **A private endpoint's CA.** A `caSecretRef` beside `endpoint`, for MinIO or Ceph behind an
   internal CA. The `aws` client has no such option today (it would be `AWS_CA_BUNDLE`), so this
   would be new for both clients.
-- **GCS uploads in CI.** No emulator takes `object_store`'s XML API uploads (above). A CI job
-  against a real bucket would need a GCS service account key as a repository secret, with a
-  lifecycle rule deleting what the runs leave.
+- **GCS uploads in CI.** No emulator takes `object_store`'s XML API uploads (above). Decided
+  after v0.193.0: a step of the kind CI against a real bucket, with a service account key as the
+  `GCS_CI_KEY` repository secret and a lifecycle rule on the bucket deleting what a cancelled
+  run leaves (above).
 - **How long `aws` stays** after phase 5. Decided in v0.192.0: one minor release, with a
   deprecation warning (webhook and event) on what still selects it, then removal (v0.193.0).

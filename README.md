@@ -1692,9 +1692,13 @@ spec:
       gcs: { bucket: firebird-backups, prefix: prod, secretRef: { name: gcs-creds } }
 ```
 
-Tested in the kind CI against Azurite (backups, restores, retention) and fake-gcs-server
-(restores and bootstrap). No emulator takes the uploads `object_store` makes to GCS (its XML
-API), so GCS uploads are not covered by a test yet.
+Tested in the kind CI against Azurite (backups, restores, retention, the journal archive,
+point-in-time recovery, a replica cluster), fake-gcs-server (restores and bootstrap) and a real
+Google Cloud Storage bucket. No emulator takes the uploads `object_store` makes to GCS (its XML
+API), so one job writes there: backups, retention, the journal archive, a point-in-time recovery
+and a bootstrap. It runs when the repository has the `GCS_CI_KEY` secret (a service account's
+JSON key, Storage Object Admin on the bucket) and the `GCS_CI_BUCKET` variable, under
+`ci/<run>-<attempt>/`, deleted at the end.
 
 **Pod settings and inherited metadata** (v0.106.0, CloudNativePG `priorityClassName`,
 `schedulerName`, `imagePullPolicy`, `imagePullSecrets` and `inheritedMetadata`). Every pod of the
