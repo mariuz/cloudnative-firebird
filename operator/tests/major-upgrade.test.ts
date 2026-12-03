@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach, type Mock } from 'vitest';
-import { KubeConfig, V1Job, V1Pod } from '@kubernetes/client-node';
+import { KubeConfig, V1Job, V1Pod, V1StatefulSet } from '@kubernetes/client-node';
 import { FirebirdClusterController } from '../src/controllers/firebirdcluster.controller';
 import {
   buildImageCheckJob,
@@ -123,6 +123,29 @@ describe('major version upgrades', () => {
     expect(instancesStartedOn(cluster, [instance('test-cluster-0', FB6), instance('test-cluster-1', FB6, false)], FB6)).toBe(false);
     expect(instancesStartedOn(cluster, [instance('test-cluster-0', FB6), instance('test-cluster-1', FB6, false)], FB6, ['test-cluster-1'])).toBe(true);
     expect(instancesStartedOn(cluster, [instance('test-cluster-0', FB6), instance('test-cluster-1', FB6)], FB6)).toBe(true);
+  });
+
+  it('counts a pod whose image an admission webhook rewrote by its revision', () => {
+    // a registry mirror rewrote the pods' images: the revision tells which template they came from
+    const cluster = replicated();
+    const mirrored = (name: string, revision: string) => {
+      const pod = instance(name, `mirror.example.com/${FB6}`);
+      pod.metadata!.labels = { 'controller-revision-hash': revision };
+      return pod;
+    };
+    const statefulSet = (image: string, observed = 2): V1StatefulSet => ({
+      metadata: { generation: 2 },
+      spec: { selector: {}, serviceName: 's', template: { spec: { containers: [{ name: 'firebird', image }] } } },
+      status: { replicas: 2, observedGeneration: observed, updateRevision: 'rev-new' },
+    });
+    const pods = [mirrored('test-cluster-0', 'rev-new'), mirrored('test-cluster-1', 'rev-new')];
+    expect(instancesStartedOn(cluster, pods, FB6)).toBe(false);
+    expect(instancesStartedOn(cluster, pods, FB6, [], statefulSet(FB6))).toBe(true);
+    // a pod of the previous revision, a template on another image, or a StatefulSet whose new
+    // generation is not observed yet (its updateRevision is stale) does not count
+    expect(instancesStartedOn(cluster, [pods[0], mirrored('test-cluster-1', 'rev-old')], FB6, [], statefulSet(FB6))).toBe(false);
+    expect(instancesStartedOn(cluster, pods, FB6, [], statefulSet(FB5))).toBe(false);
+    expect(instancesStartedOn(cluster, pods, FB6, [], statefulSet(FB6, 1))).toBe(false);
   });
 
   describe('in the controller', () => {

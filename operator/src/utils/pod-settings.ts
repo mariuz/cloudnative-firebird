@@ -7,11 +7,21 @@ import { FirebirdCluster } from '../types';
  * imagePullPolicy), and the metadata copied onto the cluster's resources (inheritedMetadata).
  */
 
-/** Pod-level fields: the service account, priority class, scheduler and image pull secrets */
-export function clusterPodSettings(cluster: FirebirdCluster): Pick<V1PodSpec, 'serviceAccountName' | 'priorityClassName' | 'schedulerName' | 'imagePullSecrets'> {
+/**
+ * Pod-level fields: the service account, priority class, scheduler and image pull secrets. No
+ * container gets the service account's token by default (CloudNativePG #11115): none of the
+ * instances' containers or the Jobs call the Kubernetes API, except the primary Lease's holder,
+ * which mounts a token of its own (utils/primary-lease.ts). Workload identity is unaffected: its
+ * webhooks inject their own projected token (EKS, AKS) or use the metadata server (GKE). Existing
+ * StatefulSets take it with their next template change, not with a restart of their own.
+ */
+export function clusterPodSettings(
+  cluster: FirebirdCluster,
+): Pick<V1PodSpec, 'serviceAccountName' | 'automountServiceAccountToken' | 'priorityClassName' | 'schedulerName' | 'imagePullSecrets'> {
   const { serviceAccountName, priorityClassName, schedulerName, imagePullSecrets } = cluster.spec;
   return {
     ...(serviceAccountName ? { serviceAccountName } : {}),
+    automountServiceAccountToken: false,
     ...(priorityClassName ? { priorityClassName } : {}),
     ...(schedulerName ? { schedulerName } : {}),
     ...(imagePullSecrets && imagePullSecrets.length > 0 ? { imagePullSecrets: imagePullSecrets.map((s) => ({ name: s.name })) } : {}),

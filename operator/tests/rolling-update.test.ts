@@ -370,6 +370,31 @@ describe('rolling update reconciliation', () => {
     expect(back.status().rollingUpdate).toBeUndefined();
   });
 
+  it('lets the primary start again when every instance was recreated together, and fails over a primary recreated alone', async () => {
+    const failover = { enabled: true, delaySeconds: 1 };
+    const cluster = {
+      ...makeCluster({ replication: { enabled: true, failover } }),
+      status: { primaryNotReadySince: new Date(Date.now() - 60_000).toISOString() },
+    } as FirebirdCluster;
+    const created = (p: V1Pod, ago: number) => ({ ...p, metadata: { ...p.metadata, creationTimestamp: new Date(Date.now() - ago * 1000) } });
+    // kubectl delete pod -l ...: every pod is new, the replicas came back first
+    const together = setup([created(pod('db-0', 'db-new', { ready: false }), 40), created(pod('db-1', 'db-new'), 39), created(pod('db-2', 'db-new'), 41)]);
+    await together.controller.reconcile(cluster);
+    expect(together.fn('createNamespacedJob')).not.toHaveBeenCalled();
+    expect(together.status().primaryNotReadySince).toBeUndefined();
+    expect(together.fn('createNamespacedEvent').mock.calls.map((c) => c[0].body.reason)).toContain('FailoverCancelled');
+
+    // the primary was recreated alone (its node lost): failed over as before
+    const alone = setup([created(pod('db-0', 'db-new', { ready: false }), 40), created(pod('db-1', 'db-new'), 3600), created(pod('db-2', 'db-new'), 3600)]);
+    await alone.controller.reconcile(cluster);
+    expect(alone.fn('createNamespacedJob').mock.calls.map((c) => c[0].body.metadata.name)).toContain('db-failover');
+
+    // recreated together, but the primary has not started within the grace period: failed over
+    const stuck = setup([created(pod('db-0', 'db-new', { ready: false }), 900), created(pod('db-1', 'db-new'), 899), created(pod('db-2', 'db-new'), 901)]);
+    await stuck.controller.reconcile(cluster);
+    expect(stuck.fn('createNamespacedJob').mock.calls.map((c) => c[0].body.metadata.name)).toContain('db-failover');
+  });
+
   it('keeps the primary restart when a reconcile starts from a stale copy of the cluster', async () => {
     const s = setup([pod('db-0', 'db-old'), pod('db-1', 'db-new'), pod('db-2', 'db-new')]);
     await s.controller.reconcile(makeCluster());

@@ -811,6 +811,22 @@ describe('FirebirdClusterController – basic reconciliation', () => {
         expect(conditions[1].lastTransitionTime).toBe('2026-02-01T00:00:00.000Z');
       });
 
+      it('stamps the generation a write with conditions was computed for, and leaves it on a partial write', async () => {
+        const { controller, patch, cluster } = setup();
+        const generation = (g: number, status?: object) => ({ ...cluster, metadata: { ...cluster.metadata, generation: g }, status }) as unknown as typeof cluster;
+        const ready = { type: 'Ready' as const, status: 'True' as const, reason: 'AllReady', message: 'm', lastTransitionTime: '2026-01-01T00:00:00.000Z' };
+        await controller.updateStatus(generation(3), { phase: 'Running', conditions: [ready] });
+        const [full] = written(patch);
+        expect(full.observedGeneration).toBe(3);
+        expect(full.conditions).toEqual([{ ...ready, observedGeneration: 3 }]);
+        // a step of generation 4 that writes no conditions does not claim them for generation 4
+        patch.mockClear();
+        await controller.updateStatus(generation(4, full), { phaseReason: 'switching over' });
+        const [partial] = written(patch);
+        expect(partial.observedGeneration).toBe(3);
+        expect((partial.conditions as Array<{ observedGeneration: number }>)[0].observedGeneration).toBe(3);
+      });
+
       it('compares with the copy the reconcile started from, not the status changed in memory since', async () => {
         const { controller, patch, cluster, copy } = setup();
         await controller.reconcile(cluster);

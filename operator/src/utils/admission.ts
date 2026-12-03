@@ -110,6 +110,21 @@ function message(err: unknown): string {
   return (err as Error).message ?? String(err);
 }
 
+/**
+ * A warning for a cluster of several instances that replicates asynchronously (CloudNativePG
+ * #11148): what a replica had not received when the primary failed is lost on failover. Given on a
+ * create, and when the instances or the replication settings change; a replica cluster aside.
+ */
+export function asynchronousReplicationWarning(cluster: FirebirdCluster, before?: FirebirdCluster['spec']): string | undefined {
+  const { instances, replication, replica } = cluster.spec;
+  if (instances < 2 || !replication?.enabled || replication.mode === 'sync' || replica?.enabled) return undefined;
+  if (before && before.instances === instances && JSON.stringify(before.replication) === JSON.stringify(replication)) return undefined;
+  return (
+    `spec.replication: asynchronous replication across ${instances} instances: transactions the replicas had not ` +
+    'received when the primary fails are lost on failover; set replication.mode: sync for no loss (README, "Synchronous Replication")'
+  );
+}
+
 export function createAdmissionValidator(lookups: AdmissionLookups): AdmissionValidator {
   return async (request: AdmissionRequest): Promise<AdmissionVerdict> => {
     const object = request.object as { metadata?: { name?: string; namespace?: string; deletionTimestamp?: string }; spec?: unknown } | undefined;
@@ -178,6 +193,8 @@ export function createAdmissionValidator(lookups: AdmissionLookups): AdmissionVa
               };
             }
           }
+          const asyncWarning = asynchronousReplicationWarning(cluster, old?.spec as FirebirdCluster['spec'] | undefined);
+          if (asyncWarning) warnings.push(asyncWarning);
           if (clone && request.operation === 'CREATE') {
             const sourceNamespace = clone.namespace ?? namespace;
             if (!(await lookups.cluster(sourceNamespace, clone.sourceCluster))) {

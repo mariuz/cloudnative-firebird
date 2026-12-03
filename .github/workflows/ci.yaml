@@ -390,8 +390,23 @@ jobs:
           expect fb-view list events yes
           # and the request itself is allowed, not just reported to be
           kubectl get firebirdcluster test-cluster -n default --as=system:serviceaccount:default:fb-viewer
-          kubectl delete rolebinding fb-viewer fb-view
-          kubectl delete serviceaccount fb-viewer fb-view
+          # the editor role, aggregated into edit: writes on the resources, not on their status
+          kubectl create serviceaccount fb-editor
+          kubectl create serviceaccount fb-edit
+          kubectl create rolebinding fb-editor --clusterrole=cloudnative-firebird-editor --serviceaccount=default:fb-editor
+          kubectl create rolebinding fb-edit --clusterrole=edit --serviceaccount=default:fb-edit
+          timeout 60 bash -c "until kubectl auth can-i create firebirdbackups.firebird.cloudnative-firebird.io -n default --as=system:serviceaccount:default:fb-edit >/dev/null 2>&1; do sleep 2; done"
+          for sa in fb-editor fb-edit; do
+            for r in firebirdclusters firebirdbackups firebirdscheduledbackups firebirdrestores firebirdusers firebirdroles firebirddatabases firebirdimagecatalogs; do
+              expect $sa create "$r.firebird.cloudnative-firebird.io" yes
+              expect $sa delete "$r.firebird.cloudnative-firebird.io" yes
+            done
+            expect $sa patch firebirdclusters.firebird.cloudnative-firebird.io no --subresource=status
+            expect $sa create firebirdclusterimagecatalogs.firebird.cloudnative-firebird.io no
+          done
+          expect fb-editor get secrets no
+          kubectl delete rolebinding fb-viewer fb-view fb-editor fb-edit
+          kubectl delete serviceaccount fb-viewer fb-view fb-editor fb-edit
 
       - name: Verify segment TLS is on by default for new clusters
         run: |

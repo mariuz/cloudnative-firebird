@@ -4,7 +4,7 @@ Inspired by [cloudnative-pg](https://github.com/cloudnative-pg/cloudnative-pg), 
 
 This document outlines the feature roadmap for upcoming releases, categorized by core operational domain.
 
-> **Status note (v0.194.0):** every item below is done; open work is in [TODO.md](TODO.md).
+> **Status note (v0.195.0):** every item below is done; open work is in [TODO.md](TODO.md).
 > Journal replication (still experimental, see TODO.md) works against the official
 > `firebirdsql/firebird` image (Firebird 4, 5 and the 6 snapshot). It covers replica re-seeding,
 > lag metrics, planned switchover, automatic failover with a primary Lease, and rolling updates with
@@ -191,6 +191,17 @@ This document outlines the feature roadmap for upcoming releases, categorized by
   - `WAIT <seconds> [<segment>]` answers as soon as a segment after the given one is archived. The Rust puller sends it between two pulls instead of sleeping, so a segment is fetched when it appears. Measured with `hack/bench/puller.sh` (removed in v0.170.0) (three replicas on one archive, a 16 MB segment every 2 s, poll 5 s): 0.08 s from the archive to the replica (median, 0.16 s at most) against 2.4 s (5 s at most) for a polling puller. A Perl segment server answers `ERR bad request`; the puller then polls as before and asks again about once a minute. The archive timeout before it (`archiveTimeoutSeconds`) is unchanged.
   - Ten pullers waiting cost the front 0.07 s of CPU in ten seconds on an archive of 5,000 segments: the archive is looked at once for all of them, and read again only when its directory changed.
   - `tests/segment-server-front.test.ts` gives the same requests to the Perl server alone and to the front: listings, downloads, refusals, forwarded requests with uploads and downloads, the contact time the isolation check reads, stopping. The kind CI runs the replicated cluster behind the front, with segment TLS.
+- [x] **CloudNativePG sweep to 1.31.0-rc1** *(v0.195.0)*
+  - The 102 commits of CloudNativePG's `main` after `a11083b` (to `9ec88ff`, December 3, 2026), with 1.30.2 and the 1.31.0-rc1 release notes, compared with this operator's code and recorded in docs/cloudnative-pg-review.md. Adopted:
+  - A major upgrade no longer waits for good when an admission webhook rewrote the instance pods' images (a registry mirror): a pod created from the StatefulSet's current revision, whose template names the new image, counts as started on it (#12012).
+  - Automatic failover leaves the primary alone while every instance pod was recreated together with it (all deleted at once), within the restart grace period, with a `FailoverCancelled` event; the replica ready first no longer replaces it (#11940).
+  - `status.observedGeneration`, and `observedGeneration` on every condition, written with the conditions only (#11560).
+  - `smartShutdownTimeout: 0` is accepted, as no wait (#11944).
+  - `automountServiceAccountToken: false` on the instance pods and every Job; only the Lease holder calls the API, with its own projected token. Existing StatefulSets take it with their next template change (#11115).
+  - A webhook warning for a cluster of several instances replicating asynchronously (#11148).
+  - The `cloudnative-firebird-editor` ClusterRole (writes on the eight namespaced kinds, not their status), aggregated into `edit` and `admin`; the README documents that writing a user, backup, schedule or restore reaches the namespace's Secrets through the Jobs (#11784, #12010).
+  - Open in TODO.md: restricting a backup's or restore's own object store, a deeper liveness probe, cancelling a switchover, annotation warnings, image signing, diverged replicas.
+  - Tests: the upgrade check with rewritten images (current, previous and unobserved revisions); failover with every pod recreated together, a primary recreated alone and one past the grace period; the generation on full and partial status writes; the token on the pods (only the Lease holder mounts one) and no update of an older StatefulSet for it alone; the warning on create, unchanged and changed updates; the editor role in the install manifest; the kind CI checks the editor and `edit` bindings.
 - [x] **Object stores: GCS uploads tested against a real bucket** *(v0.194.0)*
   - No emulator takes the uploads `object_store` makes to GCS (its XML API), so the kind CI only read from fake-gcs-server. One job of the extended track (the default image) now writes to a real Google Cloud Storage bucket through the operator and `fb-agent objects`: a logical and a physical backup uploaded at their `gs://` locations, the logical one restored, retention deleting an expired backup and keeping the new one, the journal archive uploading every segment the primary archived, a point-in-time recovery to a time from the physical backup and those journals, and a cluster bootstrapped from the logical backup. The last open point of docs/object-stores.md is closed.
   - It uses the repository's `GCS_CI_KEY` secret (a service account's JSON key, Storage Object Admin on the bucket) and `GCS_CI_BUCKET` variable, writes under `ci/<run>-<attempt>/`, and a final step deletes that prefix (only under `ci/`). Without them (a pull request from a fork) the step passes with a warning that GCS uploads were not tested. No operator change: the release publishes the tested build.

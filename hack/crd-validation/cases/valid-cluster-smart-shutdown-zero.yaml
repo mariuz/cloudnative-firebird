@@ -1,0 +1,11 @@
+# expect: valid
+# smartShutdownTimeout 0: no wait, as unset (CloudNativePG's default since 1.31)
+apiVersion: firebird.cloudnative-firebird.io/v1
+kind: FirebirdCluster
+metadata:
+  name: lifecycle
+spec:
+  instances: 1
+  storage:
+    size: 1Gi
+  smartShutdownTimeout: 0

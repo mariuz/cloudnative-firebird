@@ -50,7 +50,7 @@ Planned 2026-11-19, after the Rust agent (docs/rust-agent-roadmap.md) was done, 
   (`client: aws`, `clientImage`) removed: v0.193.0. GCS uploads (no emulator takes them) are
   tested in the kind CI against a real bucket, with the `GCS_CI_KEY` secret and the
   `GCS_CI_BUCKET` variable.
-- [ ] **A CloudNativePG sweep**: the last stopped at `a11083b` (2026-11-10).
+- [ ] **A CloudNativePG sweep**: the last stopped at `9ec88ff` (2026-12-03, 1.31.0-rc1).
 - [ ] **Firebird 6 readiness**: when Firebird 6 is released, run the "Firebird formats" workflow
   against it and move the default image once it is stable (below).
 
@@ -124,8 +124,41 @@ Nothing open.
 From the sweep of CloudNativePG's main branch after 1.30.1 (2026-10-26,
 [docs/cloudnative-pg-review.md](docs/cloudnative-pg-review.md)), most important first. The sweeps
 of 2026-10-28 (to `036d116`) and 2026-11-01 (to `4383dbf`) added nothing open; the one of
-2026-11-07 (to `db022ef`) added the first two below (both done); the one of 2026-11-10 (to
-`a11083b`) added nothing open:
+2026-11-07 (to `db022ef`) added the two marked done below them; the one of 2026-11-10 (to
+`a11083b`) added nothing open; the one of 2026-12-03 (to `9ec88ff`, 1.31.0-rc1) adopted seven
+changes in v0.195.0 and added the first six below:
+
+- [ ] **Restrict the object stores a backup or restore names itself** (CloudNativePG #12010,
+  documented in v0.195.0, README "Write Access for Users"): a `FirebirdBackup`,
+  `FirebirdScheduledBackup` or `FirebirdRestore` with its own `s3`, `azureBlob` or `gcs` sends the
+  backup, and an Azure SAS token, an SSE-C key or a GCS access token from the Secrets it names, to
+  the `endpoint` it names. Options: refuse an override whose endpoint or Secrets differ from the
+  cluster's own store unless the Secret carries an opt-in label; make a `FirebirdUser`'s status
+  say the same for a missing Secret and a missing key. Existing resources would need a
+  deprecation window.
+- [ ] **A liveness probe that sees a wedged server and hung sidecars** (CloudNativePG #11358): the
+  firebird container's liveness is a TCP check of 3050, which a server whose listener still
+  accepts connections passes, and the segment server, puller, backup file server and archive
+  follower have no probe. An exec round trip through the service manager (fencing aside), and
+  probes or heartbeats for the sidecars. A template change: one rolling update.
+- [ ] **Cancel a switchover in progress** (CloudNativePG #11956, #12040, #12067): `kubectl firebird
+  promote` does not say a switchover is running, and a running one cannot be cancelled; another
+  `promote` starts a second switchover after it. A `--force` that cancels it (the old primary
+  unfenced, the Job deleted), and a refusal otherwise.
+- [ ] **Warn on annotation values that would be ignored** (CloudNativePG #11968):
+  `reconciliationLoop`, `reconciliationDisabled` and `agent` on annotation-only updates (the
+  webhook checks only `fencedInstances` then), and an event for a pod's `reseed` with another
+  value than `true` or `volume`.
+- [ ] **Sign the release images** (CloudNativePG #11971): keyless Cosign signatures of the
+  multi-architecture index and each platform's manifest, and provenance through
+  `actions/attest-build-provenance` (the build turns BuildKit's off, as it lists unknown
+  platforms); `cosign verify` documented.
+- [ ] **Diverged replicas after a failover** (CloudNativePG #11251, #12028): re-seeding follows the
+  positions the election measured; a replica that applied a lost primary's segments up to a number
+  the new primary also reached is not detected. A lineage mark per promotion (the journal's
+  identity, or the promoting instance and sequence) compared by the puller would close it. Related:
+  a synchronous standby not ready at the failover is passed over for the asynchronous election and
+  re-seeded (documented); CloudNativePG's quorum would hold the failover back instead.
 
 - [x] **Server-side encryption for S3** (CloudNativePG #11775, v0.151.0): `encryption`
   (`AES256` or `aws:kms` with `kmsKeyId`) and `sseCustomerKey` (SSE-C, the key from a Secret) in

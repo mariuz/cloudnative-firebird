@@ -187,12 +187,15 @@ describe('probe and shutdown validation', () => {
     expect(lifecycleErrors(makeCluster({ stopDelay: 120, smartShutdownTimeout: 60, startDelay: 600, probes: { readiness: { successThreshold: 2, initialDelaySeconds: 0 } } }).spec)).toEqual([]);
     for (const switchoverDelay of [0, 30, 3600]) expect(lifecycleErrors(makeCluster({ switchoverDelay }).spec)).toEqual([]);
     expect(() => validateClusterSpec(makeCluster({ smartShutdownTimeout: 20 }))).not.toThrow();
+    // 0 is no wait, as unset (CloudNativePG's default since 1.31)
+    expect(lifecycleErrors(makeCluster({ smartShutdownTimeout: 0 }).spec)).toEqual([]);
   });
 
   it.each<[Partial<FirebirdCluster['spec']>, string]>([
     [{ stopDelay: 0 }, 'stopDelay must be an integer'],
     [{ stopDelay: 1.5 }, 'stopDelay must be an integer'],
     [{ smartShutdownTimeout: 30 }, 'must be below stopDelay (30)'],
+    [{ smartShutdownTimeout: -1 }, 'smartShutdownTimeout must be an integer of at least 0'],
     [{ stopDelay: 60, smartShutdownTimeout: 90 }, 'must be below stopDelay (60)'],
     [{ startDelay: -1 }, 'startDelay must be an integer'],
     [{ switchoverDelay: -1 }, 'switchoverDelay must be an integer of at least 0'],

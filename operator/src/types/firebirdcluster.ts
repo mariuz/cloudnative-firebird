@@ -682,7 +682,7 @@ export interface FirebirdClusterSpec {
   /**
    * Seconds a stopping instance waits for its remote client attachments to end before the server
    * is stopped (CloudNativePG smartShutdownTimeout): a preStop hook, while the pod is already out
-   * of the Services. Below stopDelay (or 30). No wait if unset.
+   * of the Services. Below stopDelay (or 30). No wait if unset or 0.
    */
   smartShutdownTimeout?: number;
   /**
@@ -772,6 +772,8 @@ export interface FirebirdClusterCondition {
   reason: string;
   message: string;
   lastTransitionTime: string;
+  /** The cluster's metadata.generation this condition was computed for (CloudNativePG #11560) */
+  observedGeneration?: number;
 }
 
 /**
@@ -872,6 +874,8 @@ export interface VolumeStatus {
  * Status of a FirebirdCluster resource.
  */
 export interface FirebirdClusterStatus {
+  /** The cluster's metadata.generation the status and its conditions were computed for */
+  observedGeneration?: number;
   /** The Firebird image of the cluster: spec.imageName, its image catalog's entry, or the operator default */
   image?: string;
   /** The managed Services the operator created (spec.managed.services.additional) */

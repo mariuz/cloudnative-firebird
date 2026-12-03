@@ -66,6 +66,7 @@ describe('the release install manifest (hack/release/bundle.sh)', () => {
       'Role',
       'RoleBinding',
       'ClusterRole',
+      'ClusterRole',
       'Service',
       'ValidatingWebhookConfiguration',
       'Deployment',
@@ -79,6 +80,20 @@ describe('the release install manifest (hack/release/bundle.sh)', () => {
     expect(viewer).toBeDefined();
     for (const role of ['view', 'edit', 'admin']) expect(viewer.metadata.labels[`rbac.authorization.k8s.io/aggregate-to-${role}`]).toBe('true');
     expect(viewer.rules).toEqual([{ apiGroups: ['firebird.cloudnative-firebird.io'], resources: ['*'], verbs: ['get', 'list', 'watch'] }]);
+    // the write role, aggregated into edit and admin only: every namespaced kind, not their status
+    const editor = docs.find((d) => d.kind === 'ClusterRole' && d.metadata.name === 'cloudnative-firebird-editor') as unknown as {
+      metadata: { labels: Record<string, string> };
+      rules: Array<{ apiGroups: string[]; resources: string[]; verbs: string[] }>;
+    };
+    expect(editor).toBeDefined();
+    expect(editor.metadata.labels['rbac.authorization.k8s.io/aggregate-to-view']).toBeUndefined();
+    for (const role of ['edit', 'admin']) expect(editor.metadata.labels[`rbac.authorization.k8s.io/aggregate-to-${role}`]).toBe('true');
+    const namespaced = crds
+      .map((f) => loadAllYaml(readFileSync(join(root, 'config/crds', f), 'utf8'))[0] as { spec: { scope: string; names: { plural: string } } })
+      .filter((c) => c.spec.scope === 'Namespaced')
+      .map((c) => c.spec.names.plural);
+    expect([...editor.rules[0].resources].sort()).toEqual([...namespaced].sort());
+    expect(editor.rules[0].resources.some((r) => r.includes('/'))).toBe(false);
     // the PodMonitor needs the Prometheus operator and stays out
     expect(kinds).not.toContain('PodMonitor');
     for (const d of docs) {

@@ -221,6 +221,22 @@ describe('admission checks', () => {
     ]);
   });
 
+  it('warns about asynchronous replication across several instances, on a create or a change of it', async () => {
+    const validate = createAdmissionValidator(lookups({}));
+    const db = (replication: object, instances = 3) => ({ ...cluster, spec: { ...cluster.spec, instances, replication } });
+    const asyncDb = db({ enabled: true });
+    const warned = (await validate(req('FirebirdCluster', asyncDb))).warnings ?? [];
+    expect(warned).toEqual([expect.stringMatching(/^spec.replication: asynchronous replication across 3 instances: .* lost on failover; set replication.mode: sync/)]);
+    // synchronous, a single instance, or no replication: nothing to say
+    for (const quiet of [db({ enabled: true, mode: 'sync' }), db({ enabled: true }, 1), db({ enabled: false })]) {
+      expect((await validate(req('FirebirdCluster', quiet))).warnings ?? []).toEqual([]);
+    }
+    // an update that leaves instances and replication alone is not warned again
+    const relabelled = { ...asyncDb, spec: { ...asyncDb.spec, description: 'new' } };
+    expect((await validate(req('FirebirdCluster', relabelled, 'UPDATE', asyncDb))).warnings ?? []).toEqual([]);
+    expect((await validate(req('FirebirdCluster', db({ enabled: true }, 4), 'UPDATE', asyncDb))).warnings ?? []).toHaveLength(1);
+  });
+
   it('refuses specs the operator rejects, and warns about missing Secrets and clone sources', async () => {
     const validate = createAdmissionValidator(lookups({ secrets: { su: { password: 'eA==' } } }));
     expect((await validate(req('FirebirdCluster', { ...cluster, spec: { ...cluster.spec, instances: 0 } }))).denied).toMatch(/instances/i);
