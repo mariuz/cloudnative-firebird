@@ -36,7 +36,7 @@ Planned 2026-11-19, after the Rust agent (docs/rust-agent-roadmap.md) was done, 
   own Firebird client, one attachment per scrape, with typed values; opt-in, `isql` stays the
   default. Next: make it the default once it has run for a while (compare `hack/agent/metrics.sh`'s
   times per scrape).
-- [ ] **Object stores other than S3**: backups, the journal archive and replica clusters speak
+- [x] **Object stores other than S3**: backups, the journal archive and replica clusters speak
   S3 (and S3-compatible endpoints: MinIO, GCS interoperability). Native Azure Blob and GCS, as
   CloudNativePG's Barman Cloud has. Design and phases (the cloud APIs directly from the agent,
   `fb-agent objects` on Apache Arrow's `object_store`; `azureBlob` and `gcs` beside every `s3`
@@ -47,8 +47,9 @@ Planned 2026-11-19, after the Rust agent (docs/rust-agent-roadmap.md) was done, 
   and GCS): v0.189.0. Phase 3 (the journal archive and point-in-time recovery on Azure Blob and
   GCS): v0.190.0. Phase 4 (replica clusters following an Azure Blob or GCS archive): v0.191.0.
   Phase 5 (the agent by default for S3, `client: aws` deprecated): v0.192.0; the aws CLI
-  (`client: aws`, `clientImage`) removed: v0.193.0. Open: GCS uploads have no test (no emulator
-  takes them; a CI job against a real bucket needs a service account key as a repository secret).
+  (`client: aws`, `clientImage`) removed: v0.193.0. GCS uploads (no emulator takes them) are
+  tested in the kind CI against a real bucket, with the `GCS_CI_KEY` secret and the
+  `GCS_CI_BUCKET` variable.
 - [ ] **A CloudNativePG sweep**: the last stopped at `a11083b` (2026-11-10).
 - [ ] **Firebird 6 readiness**: when Firebird 6 is released, run the "Firebird formats" workflow
   against it and move the default image once it is stable (below).
