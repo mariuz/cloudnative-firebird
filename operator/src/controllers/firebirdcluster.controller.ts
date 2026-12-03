@@ -1000,7 +1000,13 @@ export class FirebirdClusterController {
     // Starting: the instances run the new image; the replicas are seeded again from the primary
     const effective = withEffectiveImage(cluster, upgrade.to);
     const pods = instancePods((await this.coreApi.listNamespacedPod({ namespace, labelSelector: instancePodSelector(name) })).items, name);
-    if (cluster.spec.hibernated || instancesStartedOn(cluster, pods, upgrade.to, cluster.status?.fencedInstances ?? [])) {
+    let statefulSet: V1StatefulSet | undefined;
+    try {
+      statefulSet = await this.appsApi.readNamespacedStatefulSet({ name, namespace });
+    } catch (err) {
+      if (!isNotFound(err)) throw err;
+    }
+    if (cluster.spec.hibernated || instancesStartedOn(cluster, pods, upgrade.to, cluster.status?.fencedInstances ?? [], statefulSet)) {
       const message = `major upgrade from ${upgrade.from} to ${upgrade.to} completed`;
       log.info(message);
       await this.event(cluster, 'Normal', EventReason.MajorUpgradeCompleted, message);

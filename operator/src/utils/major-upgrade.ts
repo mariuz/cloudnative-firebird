@@ -1,7 +1,7 @@
 import { clusterPodSettings, withPodPullPolicy, withPullPolicy } from './pod-settings';
 import { withAgentInJob } from './agent';
 import { createHash } from 'crypto';
-import { V1EnvVar, V1Job, V1Pod } from '@kubernetes/client-node';
+import { V1EnvVar, V1Job, V1Pod, V1StatefulSet } from '@kubernetes/client-node';
 import { API_GROUP, FirebirdCluster, ImageCheckStatus, MajorUpgradeStatus, RESOURCE_KIND } from '../types';
 import {
   clusterLabels,
@@ -14,6 +14,7 @@ import {
 } from './resources';
 import { OPERATOR_CONFIG_DIR, replicationDirectories, replicationEnabled, UPGRADE_SCRIPTS } from './replication';
 import { isPodReady } from './routing';
+import { REVISION_LABEL } from './rolling-update';
 
 /**
  * Major version upgrades (CloudNativePG's offline major upgrade, adapted to Firebird).
@@ -257,12 +258,30 @@ export function withEffectiveImage(cluster: FirebirdCluster, image: string, offl
   return { ...cluster, spec: { ...cluster.spec, imageName: image, ...(offline ? { hibernated: true } : {}) } };
 }
 
-/** Whether every instance runs `image` and is ready (fenced instances aside) */
-export function instancesStartedOn(cluster: FirebirdCluster, pods: V1Pod[], image: string, fenced: string[] = []): boolean {
+/**
+ * Whether every instance runs `image` and is ready (fenced instances aside). A pod runs it when its
+ * container names it, or when it was created from the StatefulSet's current revision and that
+ * revision's template names it: an admission webhook may have rewritten the pod's image (a
+ * registry mirror), which would otherwise hold the upgrade at Starting for good.
+ */
+export function instancesStartedOn(
+  cluster: FirebirdCluster,
+  pods: V1Pod[],
+  image: string,
+  fenced: string[] = [],
+  statefulSet?: V1StatefulSet,
+): boolean {
   const running = pods.filter((p) => !p.metadata?.deletionTimestamp);
   if (running.length < cluster.spec.instances) return false;
+  const revision = statefulSet?.status?.updateRevision;
+  const templateOnImage =
+    !!revision &&
+    (statefulSet?.status?.observedGeneration ?? 0) >= (statefulSet?.metadata?.generation ?? 0) &&
+    statefulSet?.spec?.template?.spec?.containers?.find((c) => c.name === 'firebird')?.image === image;
   return running.every((p) => {
-    const onImage = (p.spec?.containers ?? []).find((c) => c.name === 'firebird')?.image === image;
+    const onImage =
+      (p.spec?.containers ?? []).find((c) => c.name === 'firebird')?.image === image ||
+      (templateOnImage && p.metadata?.labels?.[REVISION_LABEL] === revision);
     return onImage && (isPodReady(p) || fenced.includes(p.metadata?.name ?? ''));
   });
 }
