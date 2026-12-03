@@ -116,7 +116,8 @@ export function lifecycleErrors(spec: FirebirdCluster['spec']): string[] {
     return true;
   };
   positive('stopDelay', spec.stopDelay);
-  if (positive('smartShutdownTimeout', spec.smartShutdownTimeout) && spec.smartShutdownTimeout !== undefined) {
+  // 0 is no wait, as unset (CloudNativePG's default since 1.31)
+  if (positive('smartShutdownTimeout', spec.smartShutdownTimeout, 0) && spec.smartShutdownTimeout) {
     const stop = spec.stopDelay ?? DEFAULT_STOP_DELAY;
     if (spec.smartShutdownTimeout >= stop) errors.push(`smartShutdownTimeout (${spec.smartShutdownTimeout}) must be below stopDelay (${stop}): the server needs time to stop after it`);
   }

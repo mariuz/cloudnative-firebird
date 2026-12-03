@@ -1,0 +1,10 @@
+# expect: should be greater than or equal to 0
+apiVersion: firebird.cloudnative-firebird.io/v1
+kind: FirebirdCluster
+metadata:
+  name: lifecycle
+spec:
+  instances: 1
+  storage:
+    size: 1Gi
+  smartShutdownTimeout: -1

@@ -1,4 +1,4 @@
-# CloudNativePG review (1.28 – 1.30.1, and main to November 2026)
+# CloudNativePG review (1.28 – 1.31.0-rc1, and main to December 2026)
 
 cloudnative-firebird follows [CloudNativePG](https://github.com/cloudnative-pg/cloudnative-pg)
 where Firebird allows it. This review walks through the CloudNativePG changes from 1.28.0
@@ -162,6 +162,42 @@ snapshot specs). The others:
 | Backup and ScheduledBackup webhooks warn about the native Barman Cloud method removed in 1.32 (#11725) | No backup method is deprecated here: logical (gbak) and physical (nbackup) backups, to the volume or to S3. | n/a |
 | The technical architecture lists only the primary's instance manager as the caller of `/failsafe` (#11872) | The isolation check's peers are reached through the segment servers (README, "Isolation check"). | n/a |
 
+## Main branch to 2026-12-03, 1.31.0-rc1 (swept 2026-12-03)
+
+The 102 commits merged to CloudNativePG's `main` after `a11083b` (to `9ec88ff`, December 3, 2026)
+include 1.30.2 and the first release candidate of 1.31.0 (November 25), whose release notes were
+read with them. 44 are dependency, CI or e2e updates; others are adopters-list, license-directory
+and documentation changes (the threat assessment and threat detection pages, scheduling labels,
+supported releases, the ImageVolume feature gate) with nothing to compare. The rest, against this
+operator's code:
+
+| CloudNativePG (main, PR) | Here | Status |
+|---|---|---|
+| An endless rollout loop, and backups that never started, when an admission webhook rewrites the instance pods' images (a registry mirror): the operator compares the images it rendered, not the live ones (#12012) | Rolling updates compare the StatefulSet's own template and the pods' revision labels, never a pod's image. One place did read a live pod's image: the end of a major upgrade (every instance started on the new image), which a mirror would have held at `Starting` for good. A pod now also counts when it was created from the StatefulSet's current, observed revision and that template names the new image. | **done** (v0.195.0) |
+| No failover when every pod of a cluster was deleted at once: the primary starts again, and a pending failover is cancelled with `FailoverCancelled` (#11940) | The first replica ready again after a `kubectl delete pod -l ...` would have been elected, and the old primary re-seeded with what it had not shipped. Automatic failover now leaves the primary alone while every instance pod was recreated together with it (created within 60 s of it, less than the restart grace of 300 s, or `failover.delaySeconds` if longer, ago), with a `FailoverCancelled` event when a countdown had begun. A primary recreated alone (its node lost) is failed over as before. | **done** (v0.195.0) |
+| `observedGeneration` on the Ready condition (#11560) | `status.observedGeneration` and each condition's `observedGeneration`: the generation the reconcile that computed the conditions read. A partial status write (no conditions) leaves both as they were. `kubectl wait --for=condition=Ready` and GitOps tools no longer take a Ready of the previous spec for the new one. | **done** (v0.195.0) |
+| `smartShutdownTimeout` defaults to 0: no wait for clients on termination (#11944, #12064) | Nothing waits for clients unless `smartShutdownTimeout` is set (a preStop hook since v0.107.0). An explicit 0 was refused (at least 1); it is now accepted, as no wait. | **done** (v0.195.0) |
+| `automountServiceAccountToken: false` on the instance pods and Jobs; the containers that call the API get a projected token (#11115) | Set on the instance pods and every Job (`clusterPodSettings`). Only the primary Lease's holder calls the API, with a projected token of its own (v0.86.0). Workload identity keeps working: EKS and AKS inject their own projected token, GKE uses the metadata server. Existing StatefulSets take the field with their next template change, without a restart of their own. | **done** (v0.195.0) |
+| A webhook warning for a multi-instance cluster without synchronous replication (#11148) | A warning on a create, or a change of `instances` or `replication`, for a cluster of several instances replicating asynchronously (a replica cluster aside): what the replicas had not received is lost on failover. | **done** (v0.195.0) |
+| Editor ClusterRoles for automation (#11784); the viewer role (#11684) | `cloudnative-firebird-editor`: writes on the eight namespaced kinds, not their status or the cluster-wide image catalogs, aggregated into `edit` and `admin`. The viewer has shipped since v0.135.0. | **done** (v0.195.0) |
+| Write access to `DatabaseRole` exposes the namespace's Secrets (#12010) | The same holds here, through the Jobs: a `FirebirdUser`'s `passwordSecret`, and a backup's, schedule's or restore's own object store, whose `endpoint` receives an Azure SAS token, an SSE-C key or a GCS access token with the backup. Documented with the editor role (README, "Write Access for Users"); restricting those overrides is open (TODO.md). | documented |
+| A switchover waits until the new primary has all the data the old one published (#11885, #11932) | The switchover Job puts the old primary in full shutdown, reads its final journal sequence, and promotes only once the target and the replicas applied it with nothing pending, for every replicated database; a timeout leaves the old primary in place. | aligned |
+| Instances bootstrapped by an init container, not a Job; a restored pod does not bootstrap again (#11319, #11549, #11608, #11801, #11142) | `init-instance.sh` runs as the instance pod's init container and initializes only an empty volume (swept 2026-11-07). The StatefulSet recreates a missing pod. | aligned |
+| In-place resizing of instance pods (#11116) | Since v0.70.0 the rolling update resizes a pod through `pods/resize` when only resources changed, and restarts it otherwise. | aligned |
+| The status port always uses TLS (#11370, #11946) | Segment transfers run over mutual TLS by default for new clusters (v0.77.0), with signed requests otherwise. | aligned |
+| The failover quorum is published only once the standbys are aligned (#12023); `*` refused as a standby name with a quorum (#12063); unset sync metadata read (#12039) | A synchronous standby counts as attached only once the sync-standby Job stopped writes on the primary and saw the standby apply its last segment. There is no quorum or standby name list. | aligned / n/a |
+| A replica that diverged from the primary's timeline is detected, fenced and excluded (#11251, #12028) | The election promotes the replica with the highest position; the others with a lower or unknown one, and the old primary always, are re-seeded; a replica found ahead of the primary's archive is re-seeded too. There is no lineage identity: a replica that applied a lost primary's segments up to a number the new primary also reached is not detected. | partly; open (TODO.md) |
+| `promote --force` cancels a switchover in progress; a cancelled switchover stays cancelled (#11956, #12040, #12067, #12087) | A failed switchover is not retried until the target changes. A running one cannot be cancelled, and `promote` does not say that one is running: another `promote` starts a second switchover after it. | open (TODO.md) |
+| The liveness probe fails when the instance manager hangs (#11358) | The firebird container's liveness probe is a TCP check of port 3050, and the sidecars have none: a wedged server whose listener still accepts connections, or a hung sidecar, is not restarted. | open (TODO.md) |
+| A webhook warning on invalid annotation values that would be ignored (#11968) | `fencedInstances` is checked on annotation-only updates; `reconciliationLoop`, `reconciliationDisabled`, `agent` and a pod's `reseed` with an unknown value are ignored without a word. | open (TODO.md) |
+| Cosign signatures on each per-architecture manifest (#11971) | The release does not sign its images, and turns provenance attestations off. | open (TODO.md) |
+| Logs exported through OpenTelemetry (#11783) | The operator logs JSON to stdout and the instances to `firebird.log`, read by the cluster's own log agent. | not adopted |
+| `CONNECT` revoked from `PUBLIC` on new databases; database and schema privileges in `Database` (#11976, #11906, #10910) | Firebird has no per-database `CONNECT` privilege: an authenticated user attaches, and object privileges govern the rest. Schemas arrive with Firebird 6. | n/a |
+| Legacy synchronous configuration deprecated, sync-replica metrics (#11978, #11990, #11979) | One synchronous configuration (`replication.mode: sync`), with its own status and metrics. | n/a |
+| A shutdown no longer signals a foreign process named by a leftover `postmaster.pid` (#11992) | No script reads a PID from a file: every `kill` targets a child of the same shell. | n/a |
+| Standbys fed from the WAL archive retry streaming (#11868) | A replica cluster's follower only polls its archive, retrying on the next poll; there is no streaming source. | n/a |
+| PostgreSQL 19 and 18.7 defaults, PostgreSQL 14 dropped, extension libraries in `pg_upgrade`, orphaned failover slots, PgBouncer settings (#11936, #11833, #12005, #11935, #11286, #9998, #12011) | PostgreSQL-specific. | n/a |
+
 ## Not applicable
 
 - PgBouncer / `Pooler` features (image catalogs, TLS settings, `auth_user`, metrics): Firebird has
@@ -173,5 +209,6 @@ snapshot specs). The others:
   restricted by the generated NetworkPolicy.
 - Quorum-based failover (1.28): synchronous replication attaches one standby (v0.53.0), which a
   failover promotes without loss; a quorum of several standbys is not implemented.
-- Barman Cloud plugin migration: backups here run as Jobs with a configurable S3 client image
-  (`s3.clientImage`), so the transport is already outside the operator image.
+- Barman Cloud plugin migration: backups here run as Jobs, their transfers through the agent's
+  `fb-agent objects` (the `aws` CLI was removed in v0.193.0), so the transport is already outside
+  the operator image.

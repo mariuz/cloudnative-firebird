@@ -380,3 +380,41 @@ rules:
       - get
       - list
       - watch
+---
+# Write access for people and automation (CI, GitOps) to the operator's namespaced resources:
+# clusters, backups, schedules, restores, users, roles, databases and image catalogs. Not their
+# status (the operator's), and not the cluster-wide image catalogs. Aggregated into the built-in
+# edit and admin ClusterRoles, which already read and write a namespace's Secrets: writing a
+# FirebirdUser, FirebirdBackup, FirebirdRestore or FirebirdScheduledBackup can make the operator's
+# Jobs use any Secret of the namespace by its name (README, "Write Access for Users"), so bind this
+# role alone only to whoever may read those Secrets.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: cloudnative-firebird-editor
+  labels:
+    app.kubernetes.io/name: cloudnative-firebird
+    app.kubernetes.io/component: operator
+    rbac.authorization.k8s.io/aggregate-to-edit: "true"
+    rbac.authorization.k8s.io/aggregate-to-admin: "true"
+rules:
+  - apiGroups:
+      - firebird.cloudnative-firebird.io
+    resources:
+      - firebirdclusters
+      - firebirdbackups
+      - firebirdscheduledbackups
+      - firebirdrestores
+      - firebirdusers
+      - firebirdroles
+      - firebirddatabases
+      - firebirdimagecatalogs
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+      - delete
+      - deletecollection

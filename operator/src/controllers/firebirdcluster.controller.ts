@@ -131,7 +131,14 @@ import { metrics, recordAheadReseed, recordClusterMetrics, recordPromotion, reco
 import { RESEED_VOLUME, dataClaimName, planVolumeRecreation } from '../utils/volume-recreation';
 import { UNSCHEDULABLE_GRACE_SECONDS, maintenanceRecreatesVolumes, maintenanceVolumeRecreations } from '../utils/maintenance';
 import { EventReason, EventRecorder, EventType } from '../utils/events';
-import { PRIMARY_RESTART_GRACE_SECONDS, REVISION_LABEL, planRollingUpdate, rollingUpdateTarget, staleUnschedulablePod } from '../utils/rolling-update';
+import {
+  PRIMARY_RESTART_GRACE_SECONDS,
+  REVISION_LABEL,
+  planRollingUpdate,
+  recreatedTogether,
+  rollingUpdateTarget,
+  staleUnschedulablePod,
+} from '../utils/rolling-update';
 import {
   SyncPlanInput,
   attachedStandbys,
@@ -1406,7 +1413,18 @@ export class FirebirdClusterController {
       // a primary being deleted may still serve its clients (smart shutdown): not failed over meanwhile
       const stopping = smartShutdownInProgress(cluster, podOf(primaryPod), Date.now());
       if (stopping) log.debug({ primary: primaryPod }, 'Primary in its smart shutdown: failover waits');
-      if (primaryReady || fenced.includes(primaryPod) || plannedRestart || syncJob || stopping) {
+      // every instance was deleted at once: the primary starts again (CloudNativePG #11940)
+      const together = !primaryReady && recreatedTogether(pods.items, podOf(primaryPod), graceMs);
+      if (together && current.status?.primaryNotReadySince) {
+        log.info({ primary: primaryPod }, 'Every instance was recreated together: the primary starts again, no failover');
+        await this.event(
+          cluster,
+          'Normal',
+          EventReason.FailoverCancelled,
+          `every instance pod was recreated together: ${primaryPod} starts again as the primary instead of being failed over`,
+        );
+      }
+      if (primaryReady || fenced.includes(primaryPod) || plannedRestart || syncJob || stopping || together) {
         // a fenced primary is never failed over, a primary restarted by a rolling update, shut
         // down by a sync-standby Job or in its smart shutdown not yet
         result.primaryNotReadySince = undefined;
@@ -4303,6 +4321,14 @@ export class FirebirdClusterController {
     const { name, namespace = 'default' } = cluster.metadata;
     const key = `${namespace}/${name}`;
     const value: FirebirdClusterStatus = { ...cluster.status, ...status };
+    // a write with conditions was computed from this generation's spec: say so (CloudNativePG
+    // #11560), so kubectl wait and GitOps tools do not take a Ready of the previous spec for this one;
+    // a partial write (no conditions) leaves both as they were
+    const generation = cluster.metadata.generation;
+    if (status.conditions && generation !== undefined) {
+      value.observedGeneration = generation;
+      value.conditions = status.conditions.map((c) => ({ ...c, observedGeneration: generation }));
+    }
     if (value.conditions) value.conditions = keepTransitionTimes(cluster.status?.conditions, value.conditions);
     const canonical = canonicalStatus(value);
     // nothing changed: no write, no new resourceVersion, no watch event (CloudNativePG #11789)

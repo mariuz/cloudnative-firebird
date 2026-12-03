@@ -145,7 +145,7 @@ and the operator Deployment pinned to the release's image. One apply installs or
 # the latest release
 kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/latest/download/cloudnative-firebird.yaml
 # a release by version
-kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/download/v0.194.0/cloudnative-firebird-0.194.0.yaml
+kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/download/v0.195.0/cloudnative-firebird-0.195.0.yaml
 ```
 
 The manifest is built by `hack/release/bundle.sh` from `config/crds` and `config/deploy` (the
@@ -163,7 +163,7 @@ optional PodMonitor (`charts/cloudnative-firebird/values.yaml`). It is pushed to
 
 ```bash
 helm install cloudnative-firebird oci://ghcr.io/mariuz/charts/cloudnative-firebird \
-  --version 0.194.0 -n cloudnative-firebird-system --create-namespace
+  --version 0.195.0 -n cloudnative-firebird-system --create-namespace
 # from a checkout
 helm install cloudnative-firebird charts/cloudnative-firebird -n cloudnative-firebird-system --create-namespace
 ```
@@ -240,7 +240,7 @@ push to `main`:
 
 | Tag | What it is |
 |-----|------------|
-| `<version>` (e.g. `0.194.0`) | A release: the operator's version (`kubectl firebird version`, `PLUGIN_VERSION` in `operator/src/plugin/cli.ts`), published once, when the version first reaches `main`, together with the git tag `v<version>` and the GitHub Release carrying the install manifest. `config/deploy/deployment.yaml` pins it, so a checkout of a release deploys that release; `hack/release/version.sh` checks both agree (also a unit test), and that ROADMAP.md has an entry marked with the version: the GitHub Release's notes are that entry (`hack/release/notes.sh`), the image with its digest and the install commands (since v0.129.0). |
+| `<version>` (e.g. `0.195.0`) | A release: the operator's version (`kubectl firebird version`, `PLUGIN_VERSION` in `operator/src/plugin/cli.ts`), published once, when the version first reaches `main`, together with the git tag `v<version>` and the GitHub Release carrying the install manifest. `config/deploy/deployment.yaml` pins it, so a checkout of a release deploys that release; `hack/release/version.sh` checks both agree (also a unit test), and that ROADMAP.md has an entry marked with the version: the GitHub Release's notes are that entry (`hack/release/notes.sh`), the image with its digest and the install commands (since v0.129.0). |
 | `latest` | The current `main`, published on every push that passed CI. |
 | `sha-<commit>` | The build of one commit of `main`. |
 
@@ -277,6 +277,38 @@ events as well. `view` covers those, but `cloudnative-firebird-viewer` alone doe
 also reads the operator's log in `cloudnative-firebird-system`, which needs `view` in that
 namespace. Neither role allows the commands that change something, such as `promote`, `fence`,
 `backup` or `isql`. The kind CI checks the aggregation and the permissions of both bindings.
+
+### Write Access for Users (v0.195.0)
+
+The ClusterRole `cloudnative-firebird-editor` (as CloudNativePG's `cnpg-editor-role`) allows
+`create`, `update`, `patch` and `delete` on the namespaced resources: clusters, backups, schedules,
+restores, users, roles, databases and image catalogs. It does not cover their status, which only
+the operator writes, or the cluster-wide image catalogs. Its labels aggregate it into the built-in
+`edit` and `admin` ClusterRoles, so a namespace's editors can manage its Firebird resources:
+
+```bash
+# a CI or GitOps service account managing the Firebird resources of one namespace
+kubectl create rolebinding fb-deployer --clusterrole=cloudnative-firebird-editor \
+  --serviceaccount=ci:deployer -n default
+```
+
+**Writing these resources reaches the namespace's Secrets.** The operator's Jobs read the Secrets
+a resource names, with the cluster's service account, whoever wrote the resource. Write access to
+`FirebirdUser`, `FirebirdBackup`, `FirebirdScheduledBackup` or `FirebirdRestore` therefore amounts
+to using any Secret of the namespace whose name is known (CloudNativePG documents the same for its
+`DatabaseRole`):
+
+- **A `FirebirdUser`'s `passwordSecret`** becomes that user's password. Its status also tells a
+  missing Secret from a missing key.
+- **A backup's, a schedule's or a restore's own object store** (`s3`, `azureBlob`, `gcs`) takes an
+  `endpoint` and Secrets of its own. The Job sends the backup to that endpoint, and with it an
+  Azure SAS token or an SSE-C key as they are, and the access token a GCS key obtains from Google
+  (valid for about an hour). An S3 secret key or an Azure account key only signs the requests and
+  is not sent.
+
+The built-in `edit` and `admin` roles already read and write the namespace's Secrets, so the
+aggregation gives their holders nothing new. Bind `cloudnative-firebird-editor` on its own only to
+whoever may read the namespace's Secrets.
 
 ### Create a Firebird Cluster
 
@@ -634,7 +666,8 @@ Managing the Secret needs `create` and `update` on Secrets in the operator's Clu
 | `instanceNames` | The instance pods, in order (since v0.119.0) |
 | `lastSuccessfulBackup`, `lastFailedBackup`, `firstRecoverabilityPoint` (and `…ByMethod` per type) | From the cluster's `FirebirdBackup` resources: the latest completed and failed backups, and the oldest completed backup still present, the earliest point a restore can go back to (CloudNativePG's; since v0.123.0). Updated as a backup completes, fails or is deleted (since v0.125.0), not only at the resync. `kubectl firebird status` shows them as `Backups:`, and each schedule's next run |
 | `writeService`, `readService` | The Service clients write through (the primary's), and the one read-only clients use: `<name>-replica` with replication (unless `managed.services.disabledDefaultServices` turns it off), else the primary's again (since v0.119.0) |
-| `conditions` | Standard Kubernetes status conditions (`Ready`, `Progressing`, `Degraded`) |
+| `conditions` | Standard Kubernetes status conditions (`Ready`, `Progressing`, `Degraded`), each with the `observedGeneration` it was computed for |
+| `observedGeneration` | The cluster's `metadata.generation` the status and its conditions reflect (since v0.195.0) |
 | `replicationStatus` | Primary pod, number of active replicas, and with read-only routing the `readRoutablePods` and `laggingReplicas` |
 | `volumes` | Per-PVC requested size, capacity and expansion state (`Ready`, `Resizing`, `ResizeFailed`, `ShrinkRejected`) |
 | `rollingUpdate` | With replication: the StatefulSet revision being rolled out, the outdated instances and the current step |
@@ -643,6 +676,16 @@ Since v0.152.0 (CloudNativePG #11789) a condition keeps its `lastTransitionTime`
 stays the same (a new reason or message is not a transition), and the operator writes the status
 only when it changed. A resync of a cluster where nothing happened makes no write and no watch
 event, so `kubectl get firebirdcluster -w` prints a cluster only when its status changes.
+
+Since v0.195.0 (CloudNativePG #11560) the status and every condition carry `observedGeneration`:
+the generation of the spec the reconcile that computed them read. After a spec change, a `Ready`
+condition with an older `observedGeneration` is the previous spec's, so a deployment can wait for
+the new one:
+
+```bash
+kubectl wait firebirdcluster/db --for=jsonpath='{.status.observedGeneration}'="$(kubectl get firebirdcluster db -o jsonpath='{.metadata.generation}')"
+kubectl wait firebirdcluster/db --for=condition=Ready
+```
 
 ### Hibernation
 
@@ -1077,6 +1120,15 @@ Once the operator commits to the failover:
   failed are lost. `archiveTimeoutSeconds` bounds how long a committed transaction can wait on
   the primary before being shipped.
 - A fenced primary is never failed over, and there is no failover without a ready replica.
+- **Every instance deleted at once** (v0.195.0, CloudNativePG #11940), e.g. by
+  `kubectl delete pod -l ...`: while every instance pod was recreated together with the primary's
+  (within 60 seconds of it) and the primary has had less than the restart grace period (300
+  seconds, or `delaySeconds` if longer) to start, it is not failed over, so the replica that
+  happens to be ready first does not replace it and cost it what it had not shipped. A
+  `FailoverCancelled` event says so when a countdown had begun. A primary recreated alone (its
+  node lost) is failed over as usual.
+- A cluster of several instances replicating asynchronously gets a webhook warning saying so on
+  creation, and when `instances` or `replication` change (v0.195.0, CloudNativePG #11148).
 - `status.switchover` reports the failover (`kind: failover`, phases `Electing`, `Promoting`,
   `Completed` or `Failed`).
 - **Isolation check** (CloudNativePG's `isolationCheck`, on by default with failover): the
@@ -1603,10 +1655,14 @@ instance pods of every cluster that clones from it (matched by namespace and clu
 the clone is created, before the clone's instances copy the database.
 
 **S3 without static keys.** `s3.secretRef` is optional everywhere (backups, scheduled backups,
-restores, bootstrap recovery, journal archiving). Without it the `aws` CLI uses the credentials of
+restores, bootstrap recovery, journal archiving). Without it the agent uses the credentials of
 its pod, typically workload identity (EKS IRSA or Pod Identity) through a service account set with
 `spec.serviceAccountName` (CloudNativePG 1.29). The instance pods and every Job the operator runs
-for the cluster use that service account:
+for the cluster use that service account. Since v0.195.0 (CloudNativePG #11115) none of them mounts
+its token (`automountServiceAccountToken: false`): only the primary Lease's holder calls the
+Kubernetes API, with a projected token of its own, and workload identity brings its own token
+(EKS, AKS) or uses the metadata server (GKE). An existing cluster takes the setting with its next
+rolling update, not with one of its own:
 
 ```yaml
 spec:

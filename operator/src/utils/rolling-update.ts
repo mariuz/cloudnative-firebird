@@ -37,6 +37,25 @@ import { isPodReady } from './routing';
  */
 export const PRIMARY_RESTART_GRACE_SECONDS = 300;
 
+/** Pods created within this many seconds of the primary's were recreated together with it */
+export const RECREATED_TOGETHER_SECONDS = 60;
+
+/**
+ * Whether every instance pod was recreated together with the primary, less than `graceMs` ago:
+ * all of them were deleted at once (kubectl delete pod -l, a namespace-wide restart). The primary
+ * then starts again instead of being failed over to whichever replica is ready first, which would
+ * re-seed it and lose what it had not shipped (CloudNativePG #11940). A primary recreated alone
+ * (its node lost) or restarted in place (its container) is not covered: those are failed over.
+ */
+export function recreatedTogether(pods: V1Pod[], primary: V1Pod | undefined, graceMs: number, now = Date.now()): boolean {
+  if (!primary || primary.metadata?.deletionTimestamp) return false;
+  const created = (p: V1Pod) => (p.metadata?.creationTimestamp ? new Date(p.metadata.creationTimestamp).getTime() : NaN);
+  const primaryCreated = created(primary);
+  if (Number.isNaN(primaryCreated) || now - primaryCreated >= graceMs) return false;
+  const live = pods.filter((p) => !p.metadata?.deletionTimestamp);
+  return live.length > 1 && live.every((p) => Math.abs(created(p) - primaryCreated) <= RECREATED_TOGETHER_SECONDS * 1000);
+}
+
 /** Pod label set by the StatefulSet controller with the revision the pod was created from */
 export const REVISION_LABEL = 'controller-revision-hash';
 

@@ -370,3 +370,35 @@ rules:
       - get
       - list
       - watch
+---
+# Write access to the operator's namespaced resources (not their status), aggregated into the
+# built-in edit and admin ClusterRoles (config/deploy/rbac.yaml)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: cloudnative-firebird-editor
+  labels:
+    {{- include "cloudnative-firebird.labels" . | nindent 4 }}
+    rbac.authorization.k8s.io/aggregate-to-edit: "true"
+    rbac.authorization.k8s.io/aggregate-to-admin: "true"
+rules:
+  - apiGroups:
+      - firebird.cloudnative-firebird.io
+    resources:
+      - firebirdclusters
+      - firebirdbackups
+      - firebirdscheduledbackups
+      - firebirdrestores
+      - firebirdusers
+      - firebirdroles
+      - firebirddatabases
+      - firebirdimagecatalogs
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+      - delete
+      - deletecollection

@@ -33,7 +33,8 @@ const allContainers = (spec?: V1PodSpec): V1Container[] => [...(spec?.initContai
 
 describe('pod settings', () => {
   it('are empty without settings', () => {
-    expect(clusterPodSettings(makeCluster())).toEqual({});
+    // no service account token unless a container mounts one itself (CloudNativePG #11115)
+    expect(clusterPodSettings(makeCluster())).toEqual({ automountServiceAccountToken: false });
     const container = { name: 'c', image: 'i' };
     expect(withPullPolicy(makeCluster(), container)).toBe(container);
     expect(inheritMetadata(makeCluster(), { name: 'x', labels: { a: 'b' } })).toEqual({ name: 'x', labels: { a: 'b' } });
@@ -51,9 +52,20 @@ describe('pod settings', () => {
     for (const c of containers) expect(c.imagePullPolicy, c.name).toBe('IfNotPresent');
   });
 
+  it('mount no service account token on the instances and Jobs; only the Lease holder has one', () => {
+    const cluster = makeCluster({ replication: { enabled: true, failover: { enabled: true, primaryLease: { enabled: true } } } });
+    const pod = buildStatefulSet(cluster).spec!.template.spec!;
+    expect(pod.automountServiceAccountToken).toBe(false);
+    const withToken = [...(pod.initContainers ?? []), ...pod.containers].filter((c) =>
+      (c.volumeMounts ?? []).some((m) => pod.volumes?.find((v) => v.name === m.name)?.projected?.sources?.some((s) => s.serviceAccountToken)),
+    );
+    expect(withToken.map((c) => c.name)).toEqual(['lease-holder']);
+  });
+
   it('keep the service account alongside', () => {
     expect(clusterPodSettings(configured({ serviceAccountName: 'workload' }))).toEqual({
       serviceAccountName: 'workload',
+      automountServiceAccountToken: false,
       priorityClassName: 'database-critical',
       schedulerName: 'custom-scheduler',
       imagePullSecrets: [{ name: 'registry-credentials' }],

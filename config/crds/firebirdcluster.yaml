@@ -1486,9 +1486,9 @@ spec:
                   description: >-
                     Seconds a stopping instance waits for its remote client attachments to end
                     before the server is stopped (a preStop hook). Below stopDelay (or 30). No wait
-                    if unset.
+                    if unset or 0.
                   type: integer
-                  minimum: 1
+                  minimum: 0
                 switchoverDelay:
                   description: >-
                     Seconds the primary's clients get to finish their work when a planned
@@ -1689,6 +1689,10 @@ spec:
               description: FirebirdClusterStatus defines the observed state of a FirebirdCluster
               type: object
               properties:
+                observedGeneration:
+                  description: The cluster's metadata.generation the status and its conditions were computed for (kubectl wait, GitOps tools)
+                  type: integer
+                  format: int64
                 managedServices:
                   description: The managed Services the operator created
                   type: array
@@ -2103,3 +2107,7 @@ spec:
                       lastTransitionTime:
                         type: string
                         format: date-time
+                      observedGeneration:
+                        description: The cluster's metadata.generation this condition was computed for
+                        type: integer
+                        format: int64
