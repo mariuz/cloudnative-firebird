@@ -145,7 +145,7 @@ and the operator Deployment pinned to the release's image. One apply installs or
 # the latest release
 kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/latest/download/cloudnative-firebird.yaml
 # a release by version
-kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/download/v0.196.0/cloudnative-firebird-0.196.0.yaml
+kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/download/v0.197.0/cloudnative-firebird-0.197.0.yaml
 ```
 
 The manifest is built by `hack/release/bundle.sh` from `config/crds` and `config/deploy` (the
@@ -163,7 +163,7 @@ optional PodMonitor (`charts/cloudnative-firebird/values.yaml`). It is pushed to
 
 ```bash
 helm install cloudnative-firebird oci://ghcr.io/mariuz/charts/cloudnative-firebird \
-  --version 0.196.0 -n cloudnative-firebird-system --create-namespace
+  --version 0.197.0 -n cloudnative-firebird-system --create-namespace
 # from a checkout
 helm install cloudnative-firebird charts/cloudnative-firebird -n cloudnative-firebird-system --create-namespace
 ```
@@ -240,7 +240,7 @@ push to `main`:
 
 | Tag | What it is |
 |-----|------------|
-| `<version>` (e.g. `0.196.0`) | A release: the operator's version (`kubectl firebird version`, `PLUGIN_VERSION` in `operator/src/plugin/cli.ts`), published once, when the version first reaches `main`, together with the git tag `v<version>` and the GitHub Release carrying the install manifest. `config/deploy/deployment.yaml` pins it, so a checkout of a release deploys that release; `hack/release/version.sh` checks both agree (also a unit test), and that ROADMAP.md has an entry marked with the version: the GitHub Release's notes are that entry (`hack/release/notes.sh`), the image with its digest and the install commands (since v0.129.0). |
+| `<version>` (e.g. `0.197.0`) | A release: the operator's version (`kubectl firebird version`, `PLUGIN_VERSION` in `operator/src/plugin/cli.ts`), published once, when the version first reaches `main`, together with the git tag `v<version>` and the GitHub Release carrying the install manifest. `config/deploy/deployment.yaml` pins it, so a checkout of a release deploys that release; `hack/release/version.sh` checks both agree (also a unit test), and that ROADMAP.md has an entry marked with the version: the GitHub Release's notes are that entry (`hack/release/notes.sh`), the image with its digest and the install commands (since v0.129.0). |
 | `latest` | The current `main`, published on every push that passed CI. |
 | `sha-<commit>` | The build of one commit of `main`. |
 
@@ -252,6 +252,19 @@ image for both platforms without publishing it. Running the workflow on demand (
 `imagePullPolicy: IfNotPresent`; the kind CI builds `cloudnative-firebird:ci` from the checkout and
 substitutes it. What the operator runs from its own image (the agent's binary, the primary Lease holder)
 uses the image of the running operator, whatever tag it was deployed with.
+
+**Signatures and provenance** (since v0.197.0, CloudNativePG #11971). Every published image, its
+multi-architecture index and each platform's manifest, is signed with Cosign (keyless, Sigstore)
+by the release workflow, and has a build provenance attestation in the registry; the Release's
+manifest and chart have provenance too:
+
+```bash
+cosign verify ghcr.io/mariuz/cloudnative-firebird:0.197.0 \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp '^https://github.com/mariuz/cloudnative-firebird/\.github/workflows/release\.yaml@'
+gh attestation verify oci://ghcr.io/mariuz/cloudnative-firebird:0.197.0 -R mariuz/cloudnative-firebird
+gh attestation verify cloudnative-firebird-0.197.0.yaml -R mariuz/cloudnative-firebird
+```
 
 ### Read-only Access for Users (v0.135.0)
 
@@ -357,7 +370,8 @@ kubectl plugin list | grep firebird
 |---|---|
 | `kubectl firebird version [--operator-namespace ns]` | The plugin's version, and the operator's from its Deployment's image tag (with the ready replicas and the Deployment), with a warning when the two differ. Since v0.131.0 for the operator's. |
 | `kubectl firebird status my-cluster` | Shows the phase, the primary, the replication settings, the declarative databases, any switchover, replica cluster or upgrade, and the fenced instances. Lists every instance with its role, readiness, node, last applied segment and lag, then the latest backups, the backup schedules and any conditions that are not met. |
-| `kubectl firebird promote my-cluster 2` | Planned switchover to `my-cluster-2` (the `targetPrimary` annotation). |
+| `kubectl firebird promote my-cluster 2` | Planned switchover to `my-cluster-2` (the `targetPrimary` annotation). While a switchover or failover is in progress it refuses, instead of queueing a second one (since v0.197.0). |
+| `kubectl firebird promote --force my-cluster 0` | Cancels the switchover from `my-cluster-0` still stopping writes (phase `Stopping`), CloudNativePG's `promote --force` (since v0.197.0): the operator deletes the switchover Job and brings `my-cluster-0` back online, unless the Job had promoted the target already, in which case the switchover completes. Setting `targetPrimary` back to the old primary does the same. Once the target is promoted (phase `Promoting`) it cannot be cancelled. |
 | `kubectl firebird restart my-cluster [instance]` | Rolling restart with the primary last (`kubectl.kubernetes.io/restartedAt` on the pod template), or deletes one instance's pod. |
 | `kubectl firebird fence on\|off my-cluster 1\|all` | Edits the `fencedInstances` annotation. Lifting one instance out of `all` keeps the others fenced. |
 | `kubectl firebird hibernate on\|off my-cluster` | Sets `spec.hibernated`. |
@@ -1875,6 +1889,13 @@ resource update, even for an invalid spec. What already runs keeps running (the 
 Services, the scheduled CronJobs). The phase is `Paused` with a `Paused` condition naming the cause,
 and `ReconciliationPaused` / `ReconciliationResumed` events mark the transitions; spec changes made
 meanwhile are applied when it resumes.
+**Annotation values the operator ignores** (since v0.197.0, CloudNativePG #11968). Only the values
+above act (compared trimmed and in any case): `reconciliationLoop: off` or `reconciliationDisabled:
+"yes"` pause nothing. The webhook warns when such a value is set or changed, on an update that
+changes nothing else too, for `reconciliationDisabled` on every resource and `reconciliationLoop` and
+`agent` on clusters; it admits them all the same. A pod's `reseed` annotation with another value than
+`true` or `volume` gets a `ReseedAnnotationIgnored` Warning event on its cluster, once per pod and
+value.
 
 With replication enabled, only the primary bootstraps; replicas are then seeded by replication.
 With `replication.journalArchiveS3`, a CronJob copies archived journal segments from the

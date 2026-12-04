@@ -35,6 +35,10 @@ export const EventReason = {
   SwitchoverPromoting: 'SwitchoverPromoting',
   SwitchoverCompleted: 'SwitchoverCompleted',
   SwitchoverFailed: 'SwitchoverFailed',
+  /** A planned switchover cancelled while it stopped writes (targetPrimary set back, promote --force) */
+  SwitchoverCancelled: 'SwitchoverCancelled',
+  /** A pod's reseed annotation has a value the operator ignores (neither "true" nor "volume") */
+  ReseedAnnotationIgnored: 'ReseedAnnotationIgnored',
   PrimaryNotReady: 'PrimaryNotReady',
   FailoverStarted: 'FailoverStarted',
   PrimaryRejoined: 'PrimaryRejoined',

@@ -301,6 +301,32 @@ describe('kubectl firebird', () => {
     expect(errs.at(-1)).toContain('no replication');
   });
 
+  it('cancels a switchover still stopping writes with --force, and refuses to change one otherwise', async () => {
+    // the primary is db-1; a switchover to db-0 is stopping writes on it
+    cluster.status = { ...cluster.status, switchover: { kind: 'switchover', from: 'db-1', target: 'db-0', phase: 'Stopping' } };
+    expect(await exec('promote', 'db', '2')).toBe(2);
+    expect(errs.at(-1)).toContain('a switchover from db-1 to db-0 is in progress (Stopping): wait for it, or cancel it with kubectl firebird promote --force db db-1');
+    // --force with another instance than the old primary: refused as well
+    expect(await exec('promote', 'db', '2', '--force')).toBe(2);
+    expect(api.patchCluster).not.toHaveBeenCalled();
+    expect(await exec('promote', 'db', '1', '--force')).toBe(0);
+    expect(api.patchCluster).toHaveBeenCalledWith('prod', 'db', { metadata: { annotations: { [TARGET_PRIMARY_ANNOTATION]: 'db-1' } } });
+    expect(out.at(-1)).toContain('switchover of cluster db cancelled: db-1 stays primary unless db-0 was promoted already');
+    // past the point of no return, or a failover: not cancellable
+    api.patchCluster.mockClear();
+    cluster.status.switchover = { kind: 'switchover', from: 'db-1', target: 'db-0', phase: 'Promoting' };
+    expect(await exec('promote', 'db', '1', '--force')).toBe(2);
+    expect(errs.at(-1)).toContain('can no longer be cancelled');
+    cluster.status.switchover = { kind: 'failover', from: 'db-1', target: '', phase: 'Electing' };
+    expect(await exec('promote', 'db', '1', '--force')).toBe(2);
+    expect(errs.at(-1)).toContain('a failover from db-1 is in progress (Electing)');
+    expect(api.patchCluster).not.toHaveBeenCalled();
+    // none in progress: --force is only warned about
+    cluster.status.switchover = { kind: 'switchover', from: 'db-1', target: 'db-0', phase: 'Failed' };
+    expect(await exec('promote', 'db', '0', '--force')).toBe(0);
+    expect(errs.at(-1)).toContain('--force only cancels a switchover in progress');
+  });
+
   it('fences and unfences instances', async () => {
     expect(nextFencedList(cluster, true, 'db-2')).toEqual(['db-2']);
     expect(nextFencedList(cluster, true, '*')).toEqual(['*']);

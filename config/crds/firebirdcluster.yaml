@@ -1940,6 +1940,9 @@ spec:
                     promotedInPlace:
                       description: The target was promoted without a restart (planned switchover)
                       type: boolean
+                    cancelling:
+                      description: A planned switchover being cancelled (targetPrimary set back to the old primary while it stopped writes)
+                      type: boolean
                 synchronous:
                   description: Synchronous replication (replication.mode sync), the standby and its state
                   type: object
