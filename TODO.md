@@ -136,11 +136,12 @@ changes in v0.195.0 and added the first six below:
   cluster's own store unless the Secret carries an opt-in label; make a `FirebirdUser`'s status
   say the same for a missing Secret and a missing key. Existing resources would need a
   deprecation window.
-- [ ] **A liveness probe that sees a wedged server and hung sidecars** (CloudNativePG #11358): the
-  firebird container's liveness is a TCP check of 3050, which a server whose listener still
-  accepts connections passes, and the segment server, puller, backup file server and archive
-  follower have no probe. An exec round trip through the service manager (fencing aside), and
-  probes or heartbeats for the sidecars. A template change: one rolling update.
+- [x] **A liveness probe that sees a wedged server and hung sidecars** (CloudNativePG #11358,
+  v0.196.0): the server's liveness is a round trip to its service manager (any answer of the
+  server, a refusal included, is alive), and the segment server's sidecar answers `HEALTH` to
+  `fb-agent health`, which the isolation check does not count as contact. The puller and the
+  archive follower have no probe: their reads time out, and their long work (a seeding, a large
+  segment) would look like a hang.
 - [ ] **Cancel a switchover in progress** (CloudNativePG #11956, #12040, #12067): `kubectl firebird
   promote` does not say a switchover is running, and a running one cannot be cancelled; another
   `promote` starts a second switchover after it. A `--force` that cancels it (the old primary

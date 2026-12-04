@@ -2101,6 +2101,15 @@ jobs:
           echo "ready endpoints: $ready_ips"
           ! echo " $ready_ips " | grep -q " $(kubectl get pod test-cluster-1 -o jsonpath={.status.podIP}) "
           [ "$(kubectl get firebirdcluster test-cluster -o jsonpath={.status.phase})" = "Running" ]
+          # the liveness probes (v0.196.0): the service manager of a fenced instance still answers,
+          # and the segment server answers HEALTH, so nothing is restarted over a minute and more
+          # of fencing (six failed checks of the firebird container would restart it)
+          restarts() { kubectl get pod test-cluster-1 -o jsonpath='{range .status.containerStatuses[*]}{.name}={.restartCount} {end}'; }
+          before=$(restarts); echo "restarts while fenced: $before"
+          kubectl get pod test-cluster-1 -o jsonpath='{.spec.containers[?(@.name=="firebird")].livenessProbe.exec.command}' | grep -q service_mgr
+          sleep 80
+          after=$(restarts); echo "80 s later: $after"
+          [ "$after" = "$before" ] || { kubectl describe pod test-cluster-1 | tail -30; exit 1; }
 
           kubectl annotate firebirdcluster test-cluster "$ANN=[]" --overwrite
           kubectl wait pod/test-cluster-1 -n default --for=condition=Ready --timeout=180s

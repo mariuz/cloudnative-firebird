@@ -59,6 +59,19 @@ fn request(host: &str, request: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// The liveness probe of a segment server's container: HEALTH to the server on this pod
+/// (SEGMENT_PORT, plain or segment TLS as its clients connect), which answers it on a thread of
+/// its own without counting it as contact. Fails unless "OK" comes back within HEALTH_TIMEOUT.
+fn health() -> io::Result<()> {
+    const HEALTH_TIMEOUT: Duration = Duration::from_secs(8);
+    let mut line = String::new();
+    client::open("127.0.0.1", "HEALTH", Some(HEALTH_TIMEOUT))?.read_line(&mut line)?;
+    match line.trim_end() {
+        "OK" => Ok(()),
+        other => Err(io::Error::other(format!("the segment server answered {other:?}"))),
+    }
+}
+
 fn answer(mut stream: TcpStream, verifier: &Mutex<Verifier>) -> io::Result<()> {
     stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
     let mut line = String::new();
@@ -113,6 +126,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         ["request", host, words @ ..] if !words.is_empty() => request(host, &words.join(" ")),
+        ["health"] => health(),
         ["serve"] => serve(),
         ["puller"] => puller::run(),
         ["isolation-check"] => isolation::command().map_err(io::Error::other),

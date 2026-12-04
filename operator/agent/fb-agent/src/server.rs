@@ -6,6 +6,9 @@
 //!
 //! Its commands (each connection carries one signed request):
 //!   PING                    -> "OK"
+//!   HEALTH                  -> "OK", for the container's own liveness probe (fb-agent health):
+//!                              unlike every other request, not counted as contact by the
+//!                              isolation check, which a probe from the pod itself is not
 //!   LIST                    -> the archived segment names that are complete, one per line, then "."
 //!   GET <name>              -> "OK <size>" + the segment's bytes
 //!   WAIT <seconds> [<name>] -> "OK new" as soon as a complete segment after <name> (any segment
@@ -237,6 +240,8 @@ impl Front {
         };
         let failed = |refusal: String| Ok(Some(Left(refusal)));
         match (command, argument) {
+            // the liveness probe's, from the pod itself: no contact (isolation.rs)
+            ("HEALTH", None) if wide => writeln!(reader.get_mut(), "OK"),
             ("PING", _) if wide => {
                 self.contacted();
                 writeln!(reader.get_mut(), "OK")

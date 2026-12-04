@@ -1,5 +1,6 @@
 import { V1Lifecycle, V1Pod, V1Probe } from '@kubernetes/client-node';
 import { FirebirdCluster, ProbeTimings } from '../types';
+import { AGENT_PATH } from './agent';
 
 /**
  * How instance pods start and stop (CloudNativePG startDelay, stopDelay, smartShutdownTimeout and
@@ -27,13 +28,47 @@ function withTimings(probe: V1Probe, timings?: ProbeTimings): V1Probe {
   return result;
 }
 
+/**
+ * What fbsvcmgr prints when it reached no server: refused, reset or cut off. Any other answer,
+ * an error included (a password the server no longer takes, a database shut down), is the
+ * server's own, so it is alive.
+ */
+export const SERVER_UNREACHED = 'network request|reading data from the connection|writing data to the connection|connection (lost|shutdown|refused)';
+
+/**
+ * The firebird container's liveness check (CloudNativePG #11358): a round trip to the server's
+ * service manager, which a server whose listener still accepts connections while it is otherwise
+ * wedged fails by not answering within the probe's timeout. A fenced instance (its database shut
+ * down) is alive: the service manager still answers.
+ */
+export function serverAnswersCheck(): string {
+  return `out=$(fbsvcmgr localhost:service_mgr info_server_version 2>&1) || ! printf '%s' "$out" | grep -qiE '${SERVER_UNREACHED}'`;
+}
+
+/**
+ * The liveness probe of a segment server's container (segment-server, backup-files): a HEALTH
+ * request to it from the pod (fb-agent health), which the isolation check does not count as
+ * contact. Two minutes of failures restart the sidecar, not the database server.
+ */
+export const SEGMENT_SERVER_LIVENESS: V1Probe = {
+  exec: { command: [AGENT_PATH, 'health'] },
+  initialDelaySeconds: 10,
+  periodSeconds: 20,
+  timeoutSeconds: 10,
+  failureThreshold: 6,
+};
+
 /** The firebird container's probes: liveness and readiness always, startup with startDelay or probes.startup */
 export function instanceProbes(
   cluster: FirebirdCluster,
   readinessCommand: string[],
 ): { livenessProbe: V1Probe; readinessProbe: V1Probe; startupProbe?: V1Probe } {
   const { probes, startDelay } = cluster.spec;
-  const livenessProbe = withTimings({ tcpSocket: { port: 3050 }, initialDelaySeconds: 30, periodSeconds: 10, failureThreshold: 5 }, probes?.liveness);
+  // a minute without an answer (six checks of up to 10 seconds) restarts the server
+  const livenessProbe = withTimings(
+    { exec: { command: ['/bin/sh', '-c', serverAnswersCheck()] }, initialDelaySeconds: 30, periodSeconds: 10, timeoutSeconds: 10, failureThreshold: 6 },
+    probes?.liveness,
+  );
   // a short delay: the first checks may fail while the server starts, which only delays
   // readiness, never a restart (the liveness probe starts later)
   const readinessProbe = withTimings(

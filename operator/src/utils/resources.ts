@@ -5,7 +5,7 @@ import { instanceAffinity, instanceTopologySpreadConstraints } from './schedulin
 import { withSegmentTls } from './segment-tls-pods';
 import { withPrimaryLease } from './primary-lease';
 import { clusterPodSettings, inheritMetadata, instanceEnvFrom, projectedVolume, projectedVolumeMount, PROJECTED_VOLUME, withPodPullPolicy } from './pod-settings';
-import { instanceProbes, smartShutdownLifecycle, terminationGracePeriod } from './lifecycle';
+import { instanceProbes, SEGMENT_SERVER_LIVENESS, smartShutdownLifecycle, terminationGracePeriod } from './lifecycle';
 import { parseQuantity } from './storage';
 import { TEMP_VOLUME, tempDirectorySettings, tempVolume, tempVolumeMount } from './temp-volume';
 import { ENTRYPOINT_INIT_DIR, INIT_SQL_VOLUME, initSqlVolume } from './init-sql';
@@ -194,6 +194,7 @@ export function buildBackupFilesContainer(cluster: FirebirdCluster, image: strin
     image,
     command: [AGENT_PATH, 'segment-server'],
     ports: [{ name: 'segments', containerPort: SEGMENT_PORT, protocol: 'TCP' }],
+    livenessProbe: SEGMENT_SERVER_LIVENESS,
     env: [
       ...superuserClientEnv(cluster),
       { name: 'FILES_ONLY', value: 'true' },
@@ -759,6 +760,10 @@ export function statefulSetUpdateReason(
     JSON.stringify(desiredContainer.readinessProbe?.exec?.command)
   ) {
     return 'readinessProbe';
+  }
+  // a TCP check before v0.196.0, a service manager round trip since
+  if (canonicalJson(existingContainer.livenessProbe?.exec ?? null) !== canonicalJson(desiredContainer.livenessProbe?.exec ?? null)) {
+    return 'livenessProbe';
   }
   for (const probe of ['livenessProbe', 'readinessProbe', 'startupProbe'] as const) {
     const wanted = desiredContainer[probe];

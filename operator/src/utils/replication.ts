@@ -1,4 +1,5 @@
 import { INIT_SQL_DIR, INIT_SQL_VOLUME, initSqlVolume } from './init-sql';
+import { SEGMENT_SERVER_LIVENESS } from './lifecycle';
 import { journalArchiveOf, replicaJournalOf, sameObjectStoreLocation } from './object-store-fields';
 import { readFileSync } from 'fs';
 import { join } from 'path';
@@ -347,6 +348,7 @@ export function buildReplicationContainers(
         image: options.image,
         command: [AGENT_PATH, 'segment-server'],
         ports: [{ name: 'segments', containerPort: SEGMENT_PORT, protocol: 'TCP' }],
+        livenessProbe: SEGMENT_SERVER_LIVENESS,
         env,
         volumeMounts: [...mounts, confMount],
       },

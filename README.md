@@ -145,7 +145,7 @@ and the operator Deployment pinned to the release's image. One apply installs or
 # the latest release
 kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/latest/download/cloudnative-firebird.yaml
 # a release by version
-kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/download/v0.195.0/cloudnative-firebird-0.195.0.yaml
+kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/download/v0.196.0/cloudnative-firebird-0.196.0.yaml
 ```
 
 The manifest is built by `hack/release/bundle.sh` from `config/crds` and `config/deploy` (the
@@ -163,7 +163,7 @@ optional PodMonitor (`charts/cloudnative-firebird/values.yaml`). It is pushed to
 
 ```bash
 helm install cloudnative-firebird oci://ghcr.io/mariuz/charts/cloudnative-firebird \
-  --version 0.195.0 -n cloudnative-firebird-system --create-namespace
+  --version 0.196.0 -n cloudnative-firebird-system --create-namespace
 # from a checkout
 helm install cloudnative-firebird charts/cloudnative-firebird -n cloudnative-firebird-system --create-namespace
 ```
@@ -240,7 +240,7 @@ push to `main`:
 
 | Tag | What it is |
 |-----|------------|
-| `<version>` (e.g. `0.195.0`) | A release: the operator's version (`kubectl firebird version`, `PLUGIN_VERSION` in `operator/src/plugin/cli.ts`), published once, when the version first reaches `main`, together with the git tag `v<version>` and the GitHub Release carrying the install manifest. `config/deploy/deployment.yaml` pins it, so a checkout of a release deploys that release; `hack/release/version.sh` checks both agree (also a unit test), and that ROADMAP.md has an entry marked with the version: the GitHub Release's notes are that entry (`hack/release/notes.sh`), the image with its digest and the install commands (since v0.129.0). |
+| `<version>` (e.g. `0.196.0`) | A release: the operator's version (`kubectl firebird version`, `PLUGIN_VERSION` in `operator/src/plugin/cli.ts`), published once, when the version first reaches `main`, together with the git tag `v<version>` and the GitHub Release carrying the install manifest. `config/deploy/deployment.yaml` pins it, so a checkout of a release deploys that release; `hack/release/version.sh` checks both agree (also a unit test), and that ROADMAP.md has an entry marked with the version: the GitHub Release's notes are that entry (`hack/release/notes.sh`), the image with its digest and the install commands (since v0.129.0). |
 | `latest` | The current `main`, published on every push that passed CI. |
 | `sha-<commit>` | The build of one commit of `main`. |
 
@@ -1837,6 +1837,19 @@ whole grace period to stop. `startDelay` adds a startup probe on the server port
 slow start (a large database after a crash) is not cut short by the liveness probe. `probes`
 overrides the timings of the liveness, readiness and startup probes. All are unset by default;
 changing them rolls the instances (primary last).
+
+**Liveness** (v0.196.0, CloudNativePG #11358). The server's liveness probe is a round trip to its
+service manager (`fbsvcmgr localhost:service_mgr info_server_version`), every 10 seconds with a
+10-second timeout: six failures in a row, a minute, restart the container. A port check passed for
+a server whose listener still accepted connections while nothing answered. Any answer of the
+server is alive, its refusals too: a fenced instance (its database shut down) answers, and so does a
+server that no longer takes the container's password. Only a refused or broken connection, or no
+answer in time, fails. The segment server's sidecar (`segment-server`, or `backup-files` without
+replication) answers a `HEALTH` request from `fb-agent health` every 20 seconds, and is restarted
+after two minutes without an answer; unlike every other request, `HEALTH` does not count as a
+peer's contact for the isolation check. The puller and a replica cluster's archive follower have
+no probe: their reads time out (60 seconds per request), and a long seeding or a large segment
+would look like a hang. Moving to v0.196.0 rolls every cluster's instances once, primary last.
 
 ```yaml
 spec:
