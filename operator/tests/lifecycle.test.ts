@@ -5,7 +5,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { V1StatefulSet } from '@kubernetes/client-node';
 import { FirebirdCluster } from '../src/types';
-import { instanceProbes, lifecycleErrors, smartShutdownInProgress, smartShutdownScript } from '../src/utils/lifecycle';
+import { instanceProbes, lifecycleErrors, SEGMENT_SERVER_LIVENESS, serverAnswersCheck, smartShutdownInProgress, smartShutdownScript } from '../src/utils/lifecycle';
 import { buildStatefulSet, statefulSetNeedsUpdate, statefulSetPatchBody } from '../src/utils/resources';
 import { validateClusterSpec } from '../src/utils/validation';
 import { makeCluster } from './helpers/factories';
@@ -15,7 +15,14 @@ const firebird = (cluster: FirebirdCluster) => buildStatefulSet(cluster).spec!.t
 describe('instance probes', () => {
   it('keep the defaults without settings: no startup probe, no hook, Kubernetes grace period', () => {
     const c = firebird(makeCluster());
-    expect(c.livenessProbe).toEqual({ tcpSocket: { port: 3050 }, initialDelaySeconds: 30, periodSeconds: 10, failureThreshold: 5 });
+    // a round trip to the service manager, not a TCP check a wedged server would still pass
+    expect(c.livenessProbe).toEqual({
+      exec: { command: ['/bin/sh', '-c', serverAnswersCheck()] },
+      initialDelaySeconds: 30,
+      periodSeconds: 10,
+      timeoutSeconds: 10,
+      failureThreshold: 6,
+    });
     expect(c.readinessProbe).toMatchObject({ initialDelaySeconds: 5, periodSeconds: 5, timeoutSeconds: 5, failureThreshold: 3 });
     expect(c.readinessProbe!.exec!.command![2]).toContain('fbsvcmgr');
     expect(c.startupProbe).toBeUndefined();
@@ -25,7 +32,7 @@ describe('instance probes', () => {
 
   it('take the timings of spec.probes over the defaults', () => {
     const c = firebird(makeCluster({ probes: { liveness: { periodSeconds: 20, timeoutSeconds: 3 }, readiness: { failureThreshold: 6, successThreshold: 2 } } }));
-    expect(c.livenessProbe).toEqual({ tcpSocket: { port: 3050 }, initialDelaySeconds: 30, periodSeconds: 20, timeoutSeconds: 3, failureThreshold: 5 });
+    expect(c.livenessProbe).toEqual({ exec: { command: ['/bin/sh', '-c', serverAnswersCheck()] }, initialDelaySeconds: 30, periodSeconds: 20, timeoutSeconds: 3, failureThreshold: 6 });
     expect(c.readinessProbe).toMatchObject({ periodSeconds: 5, failureThreshold: 6, successThreshold: 2 });
   });
 
@@ -52,6 +59,54 @@ describe('instance probes', () => {
 });
 
 // each test runs the script in a shell, with real sleeps: slow on a loaded CI runner
+describe('the liveness checks', () => {
+  // a fake fbsvcmgr: prints what the file says and exits with its status
+  const check = (output: string, status: number) => {
+    const dir = mkdtempSync(join(tmpdir(), 'liveness-'));
+    writeFileSync(join(dir, 'fbsvcmgr'), `#!/bin/sh\necho "$*" > "${dir}/args"\nprintf '%s\\n' '${output}'\nexit ${status}\n`);
+    chmodSync(join(dir, 'fbsvcmgr'), 0o755);
+    const result = spawnSync('/bin/sh', ['-c', serverAnswersCheck()], { env: { ...process.env, PATH: `${dir}:${process.env.PATH}` } });
+    return { status: result.status, args: readFileSync(join(dir, 'args'), 'utf8').trim() };
+  };
+
+  it('pass while the server answers the service manager, whatever it answers', () => {
+    const ok = check('Server version: LI-V5.0.3.1683 Firebird 5.0', 0);
+    expect(ok).toEqual({ status: 0, args: 'localhost:service_mgr info_server_version' });
+    // the server's own refusals: alive (a password it no longer takes, a shutdown database)
+    expect(check('Your user name and password are not defined. Ask your database administrator to set up a Firebird login.', 1).status).toBe(0);
+    expect(check('database /var/lib/firebird/data/mydb.fdb shutdown', 1).status).toBe(0);
+  });
+
+  it('fail when no server answered', () => {
+    for (const unreached of [
+      'Unable to complete network request to host "localhost". -Failed to establish a connection.',
+      'Error reading data from the connection.',
+      'Error writing data to the connection.',
+      'connection lost to database',
+      'Connection shutdown',
+    ]) {
+      expect(check(unreached, 1).status, unreached).not.toBe(0);
+    }
+  });
+
+  it('restart a hung segment server sidecar, and a StatefulSet with the TCP check is updated', () => {
+    const replicated = buildStatefulSet(makeCluster({ replication: { enabled: true } })).spec!.template.spec!;
+    expect(replicated.containers.find((c) => c.name === 'segment-server')!.livenessProbe).toEqual(SEGMENT_SERVER_LIVENESS);
+    expect(SEGMENT_SERVER_LIVENESS.exec!.command!.slice(1)).toEqual(['health']);
+    // the puller makes only bounded reads, and may seed a database for long: no probe
+    expect(replicated.containers.find((c) => c.name === 'segment-puller')!.livenessProbe).toBeUndefined();
+    const single = buildStatefulSet(makeCluster()).spec!.template.spec!;
+    expect(single.containers.find((c) => c.name === 'backup-files')!.livenessProbe).toEqual(SEGMENT_SERVER_LIVENESS);
+    // an instance of an earlier version, with the TCP liveness check: rolled to the new probe
+    const desired = buildStatefulSet(makeCluster());
+    const old = JSON.parse(JSON.stringify(desired)) as V1StatefulSet;
+    const main = old.spec!.template.spec!.containers.find((c) => c.name === 'firebird')!;
+    main.livenessProbe = { tcpSocket: { port: 3050 as never }, initialDelaySeconds: 30, periodSeconds: 10, timeoutSeconds: 10, failureThreshold: 6 };
+    expect(statefulSetNeedsUpdate(old, desired)).toBe(true);
+    expect(statefulSetNeedsUpdate(JSON.parse(JSON.stringify(desired)), desired)).toBe(false);
+  });
+});
+
 describe('the smart shutdown script', { timeout: 20000 }, () => {
   // a fake isql: answers remote=<n> with the counts listed in a file, one per call
   const run = (counts: string[], timeout: number) => {

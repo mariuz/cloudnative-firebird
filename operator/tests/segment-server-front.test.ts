@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { ChildProcess, spawn } from 'child_process';
+import { ChildProcess, spawn, spawnSync } from 'child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { connect } from 'net';
 import { tmpdir } from 'os';
@@ -1038,6 +1038,27 @@ describe.skipIf(!agentBin)('the segment server (fb-agent segment-server)', () =>
     }
   });
 
+  it('answers the liveness probe\'s HEALTH without counting it as contact (fb-agent health)', async () => {
+    const contact = join(root, 'repl-front', 'last-contact');
+    rmSync(contact, { force: true });
+    expect(await reply('HEALTH')).toEqual(['OK']);
+    // a probe from the pod itself is no peer: the isolation check must not see it
+    expect(existsSync(contact)).toBe(false);
+    // about one database, or with an argument: not the probe's request
+    expect(await reply('HEALTH now')).toEqual(['ERR bad request']);
+    // the probe's command: OK from this pod's server, a failure otherwise
+    const health = (port: number, password = 'tok') =>
+      spawnSync(agentBin!, ['health'], { env: { ...process.env, SEGMENT_PORT: String(port), ISC_PASSWORD: password }, encoding: 'utf8', timeout: 20000 });
+    expect(health(front.port).status).toBe(0);
+    expect(existsSync(contact)).toBe(false);
+    const refused = health(front.port, 'wrong');
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr).toContain('ERR unauthorized');
+    front.child.kill('SIGKILL');
+    await new Promise((r) => front.child.once('exit', r));
+    expect(health(front.port).status).not.toBe(0);
+  });
+
   it('WAIT answers as soon as a complete segment is archived', async () => {
     for (const bad of ['WAIT', 'WAIT 0', 'WAIT 61', 'WAIT x', 'WAIT 5 ../primary', 'WAIT 5 a b']) {
       expect(await lines(front.port, bad), bad).toEqual(['ERR bad request']);
@@ -1156,6 +1177,15 @@ describe.skipIf(!agentBin)('the segment server (fb-agent segment-server)', () =>
     expect(readFileSync(join(root, 'data', 'tls-1.nbk')).equals(body)).toBe(true);
     // a request over TLS counts as contact
     expect(existsSync(join(root, 'repl-tls', 'last-contact'))).toBe(true);
+    // the liveness probe over TLS, as in a pod with segment TLS: OK, and no contact
+    rmSync(join(root, 'repl-tls', 'last-contact'));
+    const probe = spawnSync(agentBin!, ['health'], {
+      env: { ...process.env, SEGMENT_PORT: String(tlsPort), SEGMENT_TLS: 'true', SEGMENT_TLS_DIR: tlsDir, ISC_PASSWORD: 'tok' },
+      encoding: 'utf8',
+      timeout: 20000,
+    });
+    expect(probe.status, probe.stderr).toBe(0);
+    expect(existsSync(join(root, 'repl-tls', 'last-contact'))).toBe(false);
 
     // another cluster's client is refused before anything is read; so is plain text
     expect((await through(certs('cluster other CA'), 'PING').catch(() => Buffer.alloc(0))).toString()).toBe('');

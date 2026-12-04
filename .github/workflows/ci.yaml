@@ -117,7 +117,7 @@ jobs:
             npx vitest run tests/agent-conformance.test.ts tests/puller-conformance.test.ts tests/segment-server-front.test.ts tests/isolation-check.test.ts tests/segment-tls.test.ts tests/init-helpers-conformance.test.ts tests/lease-holder-conformance.test.ts tests/metrics-exporter-conformance.test.ts tests/jobs-conformance.test.ts tests/switchover.test.ts tests/sync-scripts.test.ts tests/replication-scripts.test.ts 2>&1 | tee /tmp/conformance.txt
           # none skipped: every test of these files runs the static binary, or the protocol and
           # files it shares with the operator (colour codes stripped: the runner's output has them)
-          sed 's/\x1b\[[0-9;]*m//g' /tmp/conformance.txt | grep -Eq 'Tests +149 passed \(149\)'
+          sed 's/\x1b\[[0-9;]*m//g' /tmp/conformance.txt | grep -Eq 'Tests +150 passed \(150\)'
 
       # the declarative databases beside the cluster database (docs/multi-database-replication.md):
       # "DB <file>" requests to a segment server with three archives, and one puller following all
@@ -2101,6 +2101,15 @@ jobs:
           echo "ready endpoints: $ready_ips"
           ! echo " $ready_ips " | grep -q " $(kubectl get pod test-cluster-1 -o jsonpath={.status.podIP}) "
           [ "$(kubectl get firebirdcluster test-cluster -o jsonpath={.status.phase})" = "Running" ]
+          # the liveness probes (v0.196.0): the service manager of a fenced instance still answers,
+          # and the segment server answers HEALTH, so nothing is restarted over a minute and more
+          # of fencing (six failed checks of the firebird container would restart it)
+          restarts() { kubectl get pod test-cluster-1 -o jsonpath='{range .status.containerStatuses[*]}{.name}={.restartCount} {end}'; }
+          before=$(restarts); echo "restarts while fenced: $before"
+          kubectl get pod test-cluster-1 -o jsonpath='{.spec.containers[?(@.name=="firebird")].livenessProbe.exec.command}' | grep -q service_mgr
+          sleep 80
+          after=$(restarts); echo "80 s later: $after"
+          [ "$after" = "$before" ] || { kubectl describe pod test-cluster-1 | tail -30; exit 1; }
 
           kubectl annotate firebirdcluster test-cluster "$ANN=[]" --overwrite
           kubectl wait pod/test-cluster-1 -n default --for=condition=Ready --timeout=180s
