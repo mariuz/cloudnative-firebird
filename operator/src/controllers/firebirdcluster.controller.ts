@@ -369,6 +369,8 @@ export class FirebirdClusterController {
   private readonly goneUids = new Set<string>();
   /** Clusters already warned about tls.secretName / tls.issuerRef */
   private readonly certificateWarned = new Set<string>();
+  /** Pods (UID and value) whose ignored reseed annotation was reported */
+  private readonly reseedWarned = new Set<string>();
   /** Firebird engine version per instance pod (by UID), from its segment server (VERSION) */
   private readonly engineVersions = new Map<string, string>();
 
@@ -1689,7 +1691,57 @@ export class FirebirdClusterController {
       } catch (err) {
         if (!isNotFound(err)) throw err;
       }
-      if (!job) {
+      // cancelled (CloudNativePG #11956): targetPrimary set back to the old primary while it stops
+      // writes (kubectl firebird promote --force). The Job and its pod are deleted first, then the
+      // target is asked whether the Job promoted it already: if not, the old primary is brought
+      // back online; if so, it is too late, and the switchover completes
+      let promotedBeforeCancel = false;
+      if (phase.kind !== 'failover' && (desired === phase.from || phase.cancelling)) {
+        if (!phase.cancelling) {
+          log.warn({ from: phase.from, target: phase.target }, 'Switchover cancelled: deleting its Job');
+          await this.batchApi
+            .deleteNamespacedJob({ name: jobName, namespace, propagationPolicy: 'Foreground' })
+            .catch((err) => { if (!isNotFound(err)) throw err; });
+          await persist(
+            { ...phase, cancelling: true, message: `cancelling: targetPrimary is ${phase.from} again; stopping the switchover Job` },
+            EventReason.SwitchoverCancelled,
+          );
+          return result;
+        }
+        const jobPods = await this.coreApi.listNamespacedPod({ namespace, labelSelector: `job-name=${jobName}` });
+        if (job || jobPods.items.length > 0) return result; // still being deleted
+        if (!(await this.promotedInPlace(cluster, phase.target))) {
+          log.info({ from: phase.from, target: phase.target }, 'Switchover cancelled; bringing the primary back online');
+          await persist(
+            { ...phase, cancelling: undefined, phase: 'Failed', message: `cancelled before ${phase.target} was promoted; ${phase.from} stays primary`, completionTime: now },
+            EventReason.SwitchoverCancelled,
+          );
+          if (!(current.status?.fencedInstances ?? []).includes(phase.from)) {
+            try {
+              await this.batchApi.createNamespacedJob({ namespace, body: withInheritedMetadata(cluster, buildFencingJob(cluster, phase.from, 'unfence')) });
+            } catch (err) {
+              if ((err as { code?: number })?.code !== 409) throw err;
+            }
+          }
+          return result;
+        }
+        // too late: the old primary stays shut down, and targetPrimary names the new one again
+        log.warn({ from: phase.from, target: phase.target }, 'Switchover cancelled after the target was promoted: completing it');
+        await this.event(cluster, 'Warning', EventReason.SwitchoverCancelled, `too late to cancel: ${phase.target} was promoted already; the switchover completes`);
+        await this.customApi.patchNamespacedCustomObject(
+          {
+            group: API_GROUP,
+            version: API_VERSION,
+            namespace,
+            plural: RESOURCE_PLURAL,
+            name,
+            body: { metadata: { annotations: { [TARGET_PRIMARY_ANNOTATION]: phase.target } } },
+          },
+          MERGE_PATCH,
+        );
+        promotedBeforeCancel = true;
+      }
+      if (!job && !promotedBeforeCancel) {
         // lost (e.g. deleted by hand): the Job is idempotent
         await this.batchApi.createNamespacedJob({
           namespace,
@@ -1702,11 +1754,11 @@ export class FirebirdClusterController {
         });
         return result;
       }
-      const conditions = job.status?.conditions ?? [];
+      const conditions = job?.status?.conditions ?? [];
       const jobFailed = conditions.some((c) => c.type === 'Failed' && c.status === 'True');
       // a Job that ended after promoting the target in place (before reporting it): the target is
       // the primary now, and the old primary must stay shut down
-      const targetPromoted = jobFailed && (await this.promotedInPlace(cluster, phase.target));
+      const targetPromoted = promotedBeforeCancel || (jobFailed && (await this.promotedInPlace(cluster, phase.target)));
       if (jobFailed && !targetPromoted) {
         log.warn({ target: phase.target }, 'Switchover failed; bringing the primary back online');
         await persist({
@@ -1740,6 +1792,7 @@ export class FirebirdClusterController {
       }
       phase = {
         ...phase,
+        cancelling: undefined,
         phase: 'Promoting',
         message: promotedInPlace
           ? 'target promoted in place; demoting the old primary'
@@ -1750,7 +1803,9 @@ export class FirebirdClusterController {
         ...(Object.keys(lagging).length ? { reseed: lagging } : {}),
       };
       await persist(phase);
-      await this.batchApi.deleteNamespacedJob({ name: jobName, namespace, propagationPolicy: 'Background' });
+      await this.batchApi
+        .deleteNamespacedJob({ name: jobName, namespace, propagationPolicy: 'Background' })
+        .catch((err) => { if (!isNotFound(err)) throw err; });
       log.info({ primary: phase.target, demoted: phase.from, promotedInPlace, outcome }, 'Promoting the switchover target');
       await this.recordPromotionOutcome(cluster, phase, promotedInPlace, targetPromoted ? undefined : outcome);
     }
@@ -1930,7 +1985,20 @@ export class FirebirdClusterController {
 
     for (const pod of pods.items) {
       const podName = pod.metadata?.name;
-      if (!podName || pod.metadata?.annotations?.[RESEED_ANNOTATION] !== 'true' || pod.metadata.deletionTimestamp) continue;
+      // a value the operator ignores (CloudNativePG #11968): said once per pod and value, as no
+      // webhook sees the pods
+      const value = pod.metadata?.annotations?.[RESEED_ANNOTATION];
+      if (podName && value && value !== 'true' && value !== RESEED_VOLUME && !this.reseedWarned.has(`${pod.metadata?.uid} ${value}`)) {
+        this.reseedWarned.add(`${pod.metadata?.uid} ${value}`);
+        log.warn({ pod: podName, value }, 'Ignoring a re-seed annotation with an unknown value');
+        await this.event(
+          cluster,
+          'Warning',
+          EventReason.ReseedAnnotationIgnored,
+          `${podName}: annotation ${RESEED_ANNOTATION}="${value}" is ignored: "true" re-seeds the replica, "volume" also replaces its volume`,
+        );
+      }
+      if (!podName || !pod.metadata || value !== 'true' || pod.metadata.deletionTimestamp) continue;
       if (podName === primaryPod) {
         log.warn({ pod: podName }, 'Ignoring the re-seed annotation on the primary');
         continue;

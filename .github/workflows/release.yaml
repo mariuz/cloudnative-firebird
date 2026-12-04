@@ -43,6 +43,9 @@ jobs:
     permissions:
       contents: write
       packages: write
+      # keyless signing (Sigstore) and build provenance attestations: the run's OIDC identity
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -116,6 +119,31 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      # CloudNativePG #11971: keyless Cosign signatures of the multi-architecture index and of each
+      # platform's manifest (a pull by platform verifies too), from this workflow's identity
+      - uses: sigstore/cosign-installer@v3
+        if: steps.version.outputs.publish == 'true'
+
+      - name: Sign the image
+        if: steps.version.outputs.publish == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          cosign sign --yes "$IMAGE@$DIGEST"
+          for platform in $(docker buildx imagetools inspect --raw "$IMAGE@$DIGEST" | jq -r '.manifests[].digest'); do
+            cosign sign --yes "$IMAGE@$platform"
+          done
+          echo "signed $IMAGE@$DIGEST and its platform manifests"
+
+      # build provenance (SLSA), stored beside the image in the registry: gh attestation verify
+      - name: Image provenance
+        if: steps.version.outputs.publish == 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
       - name: Tag v${{ steps.version.outputs.version }}
         if: steps.version.outputs.git_tag == 'true'
         env:
@@ -144,6 +172,15 @@ jobs:
           echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io --username "${{ github.actor }}" --password-stdin
           helm push "$FILE" "oci://ghcr.io/${{ github.repository_owner }}/charts"
 
+      # the release's files (the install manifest and the chart) get provenance too
+      - name: Release files provenance
+        if: steps.version.outputs.version_tag == 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            ${{ steps.bundle.outputs.file }}
+            ${{ steps.chart.outputs.file }}
+
       - name: Release v${{ steps.version.outputs.version }}
         if: steps.version.outputs.version_tag == 'true'
         env:
@@ -164,6 +201,14 @@ jobs:
             echo "## Install or upgrade"
             echo
             echo "Operator image: \`$IMAGE:$VERSION\` (linux/amd64, linux/arm64${DIGEST:+; \`$DIGEST\`})."
+            echo
+            echo "Signed with Cosign (keyless) and attested with build provenance:"
+            echo
+            echo '```bash'
+            echo "cosign verify $IMAGE:$VERSION --certificate-oidc-issuer https://token.actions.githubusercontent.com \\"
+            echo "  --certificate-identity-regexp '^https://github.com/${{ github.repository }}/\.github/workflows/release\.yaml@'"
+            echo "gh attestation verify oci://$IMAGE:$VERSION -R ${{ github.repository }}"
+            echo '```'
             echo
             echo "The CRDs and the operator, in one manifest:"
             echo

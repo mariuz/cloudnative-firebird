@@ -1074,6 +1074,12 @@ export interface SwitchoverStatus {
   reseed?: Record<string, string>;
   /** The target was promoted without a restart (planned switchover, segment server PROMOTE) */
   promotedInPlace?: boolean;
+  /**
+   * A planned switchover being cancelled (since v0.197.0): targetPrimary was set back to the old
+   * primary while it stopped writes; its Job is deleted, and the old primary brought back online
+   * unless the Job had promoted the target already
+   */
+  cancelling?: boolean;
 }
 
 /**

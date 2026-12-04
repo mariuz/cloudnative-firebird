@@ -221,6 +221,35 @@ describe('admission checks', () => {
     ]);
   });
 
+  it('warns about annotation values the operator would ignore, when they are set or changed', async () => {
+    const validate = createAdmissionValidator(lookups({}));
+    const annotated = (annotations: Record<string, string>) => ({ ...cluster, metadata: { ...cluster.metadata, annotations } });
+    const loop = 'firebird.cloudnative-firebird.io/reconciliationLoop';
+    const disabled = 'firebird.cloudnative-firebird.io/reconciliationDisabled';
+    const agent = 'firebird.cloudnative-firebird.io/agent';
+    // an annotation-only update: admitted, with the warning
+    const off = await validate(req('FirebirdCluster', annotated({ [loop]: 'off' }), 'UPDATE', cluster));
+    expect(off.denied).toBeUndefined();
+    expect(off.warnings).toEqual([`annotation ${loop}: "off" is ignored: only "disabled" pauses the reconciliation (kubectl firebird reconcile off)`]);
+    expect((await validate(req('FirebirdCluster', annotated({ [disabled]: 'yes' }), 'UPDATE', cluster))).warnings).toEqual([
+      `annotation ${disabled}: "yes" is ignored: only "true" pauses the reconciliation`,
+    ]);
+    expect((await validate(req('FirebirdCluster', annotated({ [agent]: 'go' }), 'UPDATE', cluster))).warnings?.[0]).toContain(`annotation ${agent}: "go" is ignored`);
+    // the values it acts on, in any case and spacing, say nothing
+    for (const value of [{ [loop]: ' Disabled ' }, { [loop]: 'enabled' }, { [disabled]: 'TRUE' }, { [disabled]: 'false' }, { [agent]: 'rust' }]) {
+      expect((await validate(req('FirebirdCluster', annotated(value), 'UPDATE', cluster))).warnings ?? [], JSON.stringify(value)).toEqual([]);
+    }
+    // an unchanged value is not warned about again, on any later update
+    const stored = annotated({ [loop]: 'off' });
+    expect(await validate(req('FirebirdCluster', { ...stored, metadata: { ...stored.metadata, labels: { a: 'b' } } }, 'UPDATE', stored))).toEqual({});
+    // the other kinds read reconciliationDisabled too
+    const backup = { metadata: { name: 'b', namespace: 'default', annotations: { [disabled]: '1' } }, spec: { clusterName: 'db' } };
+    const plain = { ...backup, metadata: { name: 'b', namespace: 'default' } };
+    expect((await validate(req('FirebirdBackup', backup, 'UPDATE', plain))).warnings).toEqual([
+      `annotation ${disabled}: "1" is ignored: only "true" pauses the reconciliation`,
+    ]);
+  });
+
   it('warns about asynchronous replication across several instances, on a create or a change of it', async () => {
     const validate = createAdmissionValidator(lookups({}));
     const db = (replication: object, instances = 3) => ({ ...cluster, spec: { ...cluster.spec, instances, replication } });

@@ -79,6 +79,21 @@ describe('replica re-seeding', () => {
     expect(fn('deleteNamespacedPod')).not.toHaveBeenCalled();
   });
 
+  it('says once that a reseed annotation with another value is ignored, and acts on none', async () => {
+    const yes = { ...pod('db-2', 'u2'), metadata: { name: 'db-2', uid: 'u2', annotations: { [RESEED_ANNOTATION]: 'yes' } } };
+    const { controller, fn, reseedPatched } = setup([pod('db-0', 'u0'), pod('db-1', 'u1'), yes]);
+    const ignored = () =>
+      fn('createNamespacedEvent').mock.calls.map((c) => c[0].body).filter((e) => e.reason === 'ReseedAnnotationIgnored');
+    await controller.reconcile(makeCluster());
+    expect(ignored()).toHaveLength(1);
+    expect(ignored()[0]).toMatchObject({ type: 'Warning', message: expect.stringContaining('db-2: annotation firebird.cloudnative-firebird.io/reseed="yes" is ignored') });
+    expect(fn('deleteNamespacedPod')).not.toHaveBeenCalled();
+    expect(reseedPatched() ?? '').toBe('');
+    // not again for the same pod and value
+    await controller.reconcile(makeCluster());
+    expect(ignored()).toHaveLength(1);
+  });
+
   it('excludes replicas being re-seeded from the seed sources', async () => {
     const { controller, fn } = setup([pod('db-0', 'u0'), pod('db-1', 'u1'), pod('db-2', 'u2', { reseed: true })]);
     await controller.reconcile(makeCluster());

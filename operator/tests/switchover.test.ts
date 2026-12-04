@@ -115,6 +115,60 @@ describe('planned switchover', () => {
     expect(labels(failed, 'db-0')[0][0].value['firebird.cloudnative-firebird.io/role']).toBe('primary');
   });
 
+  it('cancels a switchover still stopping writes when targetPrimary names the old primary again', async () => {
+    const stopping: SwitchoverStatus = { kind: 'switchover', target: 'db-1', from: 'db-0', phase: 'Stopping' };
+    const events = (s: ReturnType<typeof setup>) => s.fn('createNamespacedEvent').mock.calls.map((c) => c[0].body.reason);
+    // kubectl firebird promote --force db db-0: the Job is deleted first, with its pod
+    const asked = setup({ job: {}, stored: makeCluster('db-0', { switchover: stopping }) });
+    await asked.controller.reconcile(makeCluster('db-0', { switchover: stopping }));
+    expect(asked.fn('deleteNamespacedJob')).toHaveBeenCalledWith({ name: 'db-switchover', namespace: 'default', propagationPolicy: 'Foreground' });
+    expect(asked.status().switchover).toMatchObject({ phase: 'Stopping', cancelling: true, message: expect.stringContaining('cancelling') });
+    expect(events(asked)).toContain('SwitchoverCancelled');
+    expect(asked.created()).toEqual([]);
+
+    // still being deleted (the Job, or its pod): nothing else, and the Job is not created again
+    const cancelling = { ...stopping, cancelling: true };
+    for (const opts of [{ job: {} }, { jobPods: [{ metadata: { name: 'db-switchover-x' } }] }]) {
+      const s = setup({ ...opts, stored: makeCluster('db-0', { switchover: cancelling }) });
+      await s.controller.reconcile(makeCluster('db-0', { switchover: cancelling }));
+      expect(s.created()).toEqual([]);
+      expect(s.fn('patchNamespacedCustomObjectStatus')).not.toHaveBeenCalledWith(
+        expect.objectContaining({ body: [expect.objectContaining({ value: expect.objectContaining({ switchover: expect.objectContaining({ phase: 'Failed' }) }) })] }),
+      );
+    }
+
+    // gone, and the target not promoted: the old primary is unfenced and stays primary
+    const back = setup({ stored: makeCluster('db-0', { switchover: cancelling }) });
+    await back.controller.reconcile(makeCluster('db-0', { switchover: cancelling }));
+    expect(back.status().switchover).toMatchObject({ phase: 'Failed', message: 'cancelled before db-1 was promoted; db-0 stays primary' });
+    expect(back.status().switchover.cancelling).toBeUndefined();
+    expect(back.created().map((j) => j.metadata?.name)).toEqual(['db-0-fencing']);
+    expect(back.created()[0].metadata?.labels).toMatchObject({ 'firebird.cloudnative-firebird.io/fencing-action': 'unfence' });
+    expect(back.created().some((j) => j.metadata?.name === 'db-switchover')).toBe(false);
+    expect(events(back)).toContain('SwitchoverCancelled');
+    // and stays cancelled: targetPrimary names the primary
+    const after = setup({ stored: makeCluster('db-0', { switchover: back.status().switchover }) });
+    await after.controller.reconcile(makeCluster('db-0', { switchover: back.status().switchover }));
+    expect(after.created().some((j) => j.metadata?.name === 'db-switchover')).toBe(false);
+  });
+
+  it('completes a cancelled switchover whose Job had promoted the target already', async () => {
+    const cancelling: SwitchoverStatus = { kind: 'switchover', target: 'db-1', from: 'db-0', phase: 'Stopping', cancelling: true };
+    const segment = vi.fn().mockImplementation(async (host: string, _port: number, line: string) =>
+      host.startsWith('db-1.') && line.endsWith(' POSITION') ? ['OK primary'] : ['OK 40 0 0'],
+    );
+    const s = setup({ segment, stored: makeCluster('db-0', { switchover: cancelling }) });
+    await s.controller.reconcile(makeCluster('db-0', { switchover: cancelling }));
+    expect(s.status().switchover).toMatchObject({ phase: 'Promoting', promotedInPlace: true });
+    expect(s.status().switchover.cancelling).toBeUndefined();
+    // targetPrimary names the new primary again, so nothing switches back
+    expect(s.fn('patchNamespacedCustomObject')).toHaveBeenCalledWith(
+      expect.objectContaining({ body: { metadata: { annotations: { [TARGET_PRIMARY_ANNOTATION]: 'db-1' } } } }),
+      expect.anything(),
+    );
+    expect(s.created().some((j) => j.metadata?.name === 'db-0-fencing')).toBe(false);
+  });
+
   it('does nothing when the target is already the primary', async () => {
     const s = setup();
     await s.controller.reconcile(makeCluster('db-0'));

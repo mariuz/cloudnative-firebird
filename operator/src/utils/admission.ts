@@ -1,4 +1,5 @@
 import { replicaSourceRefusal, volumeSnapshotRefusal } from './replication';
+import { annotationWarnings } from './annotation-warnings';
 import { awsClientPaths, awsClientRemoval, objectStoreOf } from './object-store';
 import { segmentTlsRequired } from './segment-tls-default';
 import { CoordinationV1Api, CoreV1Api, CustomObjectsApi, KubeConfig, V1Secret } from '@kubernetes/client-node';
@@ -134,7 +135,13 @@ export function createAdmissionValidator(lookups: AdmissionLookups): AdmissionVa
     const kind = request.kind.kind;
     const specChanged = request.operation === 'CREATE' || JSON.stringify(old?.spec) !== JSON.stringify(object.spec);
     const namespace = object.metadata?.namespace ?? request.namespace ?? 'default';
-    const warnings: string[] = [];
+    // annotation values the operator would ignore, set or changed by this request (CloudNativePG #11968)
+    const warnings: string[] = annotationWarnings(
+      kind,
+      (object.metadata as { annotations?: Record<string, string> } | undefined)?.annotations,
+      request.operation === 'CREATE' ? undefined : old?.metadata?.annotations,
+    );
+    const onlyWarnings = (): AdmissionVerdict => (warnings.length ? { warnings } : {});
 
     // the fenced-instances annotation is checked whenever it changes too
     if (kind === 'FirebirdCluster' && !specChanged) {
@@ -145,9 +152,9 @@ export function createAdmissionValidator(lookups: AdmissionLookups): AdmissionVa
       } catch (err) {
         return { denied: message(err) };
       }
-      return {};
+      return onlyWarnings();
     }
-    if (!specChanged) return {};
+    if (!specChanged) return onlyWarnings();
     // the aws CLI is gone: what still names it is refused on a create or change (a stored
     // resource keeps running on the agent, with a Warning event on its cluster)
     const removed = awsClientRemoval(awsClientPaths(object.spec));

@@ -113,7 +113,13 @@ Planned 2026-11-19, after the Rust agent (docs/rust-agent-roadmap.md) was done, 
 
 ## Backups and restore
 
-Nothing open.
+- [ ] **Scheduled restore drills**: a schedule (on `FirebirdScheduledBackup`, or a resource of its
+  own) that restores the latest completed backup into a throwaway database (a `FirebirdRestore`
+  with its own `targetDatabase`, or a short-lived single-instance cluster for physical and volume
+  snapshot backups), runs a check (row counts of chosen tables, or `gfix -v -full`), records the
+  outcome in the backup's and the cluster's status (`lastRestoreDrill`) with an event and a metric,
+  and removes what it restored. `verify: true` reads a logical backup back already; a drill shows
+  the whole chain restores, PITR journals included.
 
 ## Users
 
@@ -142,24 +148,39 @@ changes in v0.195.0 and added the first six below:
   `fb-agent health`, which the isolation check does not count as contact. The puller and the
   archive follower have no probe: their reads time out, and their long work (a seeding, a large
   segment) would look like a hang.
-- [ ] **Cancel a switchover in progress** (CloudNativePG #11956, #12040, #12067): `kubectl firebird
-  promote` does not say a switchover is running, and a running one cannot be cancelled; another
-  `promote` starts a second switchover after it. A `--force` that cancels it (the old primary
-  unfenced, the Job deleted), and a refusal otherwise.
-- [ ] **Warn on annotation values that would be ignored** (CloudNativePG #11968):
-  `reconciliationLoop`, `reconciliationDisabled` and `agent` on annotation-only updates (the
-  webhook checks only `fencedInstances` then), and an event for a pod's `reseed` with another
-  value than `true` or `volume`.
-- [ ] **Sign the release images** (CloudNativePG #11971): keyless Cosign signatures of the
-  multi-architecture index and each platform's manifest, and provenance through
-  `actions/attest-build-provenance` (the build turns BuildKit's off, as it lists unknown
-  platforms); `cosign verify` documented.
+- [x] **Cancel a switchover in progress** (CloudNativePG #11956, #12040, #12067, v0.197.0):
+  `kubectl firebird promote` refuses while a switchover or failover runs; `promote --force` with
+  the old primary (or `targetPrimary` set back to it) cancels a switchover still stopping writes:
+  its Job is deleted, then the old primary is unfenced, or the switchover completes if the Job had
+  promoted the target already.
+- [x] **Warn on annotation values that would be ignored** (CloudNativePG #11968, v0.197.0):
+  webhook warnings for `reconciliationDisabled`, `reconciliationLoop` and `agent` when set or
+  changed, annotation-only updates included; a `ReseedAnnotationIgnored` event for a pod's
+  `reseed` with another value than `true` or `volume`.
+- [x] **Sign the release images** (CloudNativePG #11971, v0.197.0): keyless Cosign signatures of
+  the multi-architecture index and each platform's manifest, build provenance for the image (in
+  the registry) and for the Release's manifest and chart; `cosign verify` and
+  `gh attestation verify` documented.
 - [ ] **Diverged replicas after a failover** (CloudNativePG #11251, #12028): re-seeding follows the
   positions the election measured; a replica that applied a lost primary's segments up to a number
   the new primary also reached is not detected. A lineage mark per promotion (the journal's
   identity, or the promoting instance and sequence) compared by the puller would close it. Related:
   a synchronous standby not ready at the failover is passed over for the asynchronous election and
   re-seeded (documented); CloudNativePG's quorum would hold the failover back instead.
+
+- [ ] **Export logs over OpenTelemetry** (CloudNativePG #11783, 1.31): the operator's logs, and
+  optionally the instances' (`firebird.log`, `replication.log`, the agent's), sent over OTLP (gRPC
+  or HTTP, TLS and headers) to a collector named by the standard `OTEL_*` variables: from the
+  operator Deployment for its own, from the cluster's `env` / `envFrom` (or a field of its own) for
+  the instances', where the agent would tail the server's log files and ship them as structured
+  records. Records a collector cannot take in time are dropped; stdout stays as it is.
+- [ ] **`kubectl firebird upgrade`: a major upgrade's dry run**: before `imageName` moves to
+  another Firebird major version, check what the operator's major upgrade (backup and restore with
+  the new image) will need and say it: the image's version and ODS against the instances' (the
+  image check Job the operator already runs), the free space for the backup and the restored
+  database on each volume, replication and the declarative databases it will convert, an
+  estimate of the time the cluster is offline (from the database size), and what the
+  `FirebirdImageCatalog` or `imageName` change would be. `--apply` then makes the change.
 
 - [x] **Server-side encryption for S3** (CloudNativePG #11775, v0.151.0): `encryption`
   (`AES256` or `aws:kms` with `kmsKeyId`) and `sseCustomerKey` (SSE-C, the key from a Secret) in

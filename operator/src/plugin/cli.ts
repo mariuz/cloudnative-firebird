@@ -13,7 +13,7 @@ import { RECONCILIATION_LOOP_ANNOTATION, reconciliationPaused } from '../utils/s
  * and routing): the operator's constants it writes are repeated here and checked by the tests.
  */
 
-export const PLUGIN_VERSION = '0.196.0';
+export const PLUGIN_VERSION = '0.197.0';
 
 export const TARGET_PRIMARY_ANNOTATION = `${API_GROUP}/targetPrimary`;
 export const FENCED_INSTANCES_ANNOTATION = `${API_GROUP}/fencedInstances`;
@@ -76,7 +76,8 @@ Usage: kubectl firebird <command> [arguments] [-n namespace] [--context context]
 
 Commands:
   status <cluster>                          the cluster, its instances, replication, databases and backups
-  promote <cluster> <instance>              switchover: promote a replica (targetPrimary annotation)
+  promote <cluster> <instance> [--force]    switchover: promote a replica (targetPrimary annotation); with
+                                            --force and the old primary, cancel a switchover still stopping writes
   restart <cluster> [instance]              rolling restart of the cluster (primary last), or restart one instance
   fence on|off <cluster> <instance|all>     fence (database full shutdown) or unfence instances
   hibernate on|off <cluster>                stop every instance keeping the volumes, or resume
@@ -120,7 +121,7 @@ interface Parsed {
 }
 
 const VALUE_FLAGS = new Set(['namespace', 'context', 'type', 'level', 'name', 'snapshot-class', 'instance', 'container', 'tail', 'output', 'operator-namespace', 'database', 'target', 'clients', 'transactions']);
-const BOOLEAN_FLAGS = new Set(['replica', 'help', 'follow', 'no-logs', 'keep', 'no-reuse-pvc', 'verify', 'no-verify']);
+const BOOLEAN_FLAGS = new Set(['replica', 'help', 'follow', 'no-logs', 'keep', 'no-reuse-pvc', 'verify', 'no-verify', 'force']);
 const SHORT: Record<string, string> = { n: 'namespace', f: 'follow', o: 'output' };
 
 export function parseArgs(argv: string[]): Parsed {
@@ -533,6 +534,26 @@ export async function run(argv: string[], api: PluginApi, io: PluginIo, defaultN
         const cluster = await api.getCluster(namespace, name);
         if (cluster.spec.replication?.enabled !== true) throw new UsageError(`cluster ${name} has no replication: there is no replica to promote`);
         const target = instanceName(cluster, arg);
+        const force = parsed.flags.has('force');
+        // a switchover or failover in progress (CloudNativePG #11956): not changed by accident; a
+        // planned switchover still stopping writes is cancelled with --force and the old primary
+        const running = cluster.status?.switchover;
+        if (running && ['Electing', 'Stopping', 'Promoting'].includes(running.phase)) {
+          const what = running.kind === 'failover' ? `a failover from ${running.from}` : `a switchover from ${running.from} to ${running.target}`;
+          const cancellable = running.kind !== 'failover' && running.phase === 'Stopping';
+          if (!force || !cancellable || target !== running.from) {
+            throw new UsageError(
+              `${what} is in progress (${running.phase}${running.cancelling ? ', cancelling' : ''}): ` +
+                (cancellable
+                  ? `wait for it, or cancel it with kubectl firebird promote --force ${name} ${running.from}`
+                  : `it can no longer be cancelled; wait for it (kubectl firebird status ${name})`),
+            );
+          }
+          await api.patchCluster(namespace, name, { metadata: { annotations: { [TARGET_PRIMARY_ANNOTATION]: running.from } } });
+          io.out(`switchover of cluster ${name} cancelled: ${running.from} stays primary unless ${running.target} was promoted already (kubectl firebird status ${name} follows it)`);
+          return 0;
+        }
+        if (force) io.err('warning: --force only cancels a switchover in progress; there is none: requesting a switchover');
         const pods = await api.listPods(namespace, `${CLUSTER_LABEL}=${name},app.kubernetes.io/component=database`);
         const primary = primaryOf(cluster, pods);
         if (target === primary) throw new UsageError(`${target} is the primary already`);
