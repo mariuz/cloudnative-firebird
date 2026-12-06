@@ -159,6 +159,18 @@ export function validateClusterSpec(cluster: FirebirdCluster): void {
         `Invalid replication synchronous.dataDurability: ${sync.dataDurability}. Must be required or preferred.`,
       );
     }
+    if (sync?.podFailureDomainKeys !== undefined && sync.nodeFailureDomainKeys !== undefined) {
+      throw new ValidationError('Replication synchronous: set at most one of podFailureDomainKeys and nodeFailureDomainKeys.');
+    }
+    for (const field of ['podFailureDomainKeys', 'nodeFailureDomainKeys'] as const) {
+      const keys = sync?.[field];
+      if (keys === undefined) continue;
+      // a label key: an optional DNS prefix and a name of up to 63 characters
+      const labelKey = /^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*\/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$/;
+      if (!Array.isArray(keys) || keys.length === 0 || keys.some((k) => typeof k !== 'string' || !labelKey.test(k))) {
+        throw new ValidationError(`Replication synchronous.${field} must list label keys (e.g. topology.kubernetes.io/zone).`);
+      }
+    }
     if (sync?.standbyUnavailableSeconds !== undefined && (!Number.isInteger(sync.standbyUnavailableSeconds) || sync.standbyUnavailableSeconds < 1)) {
       throw new ValidationError(
         `Invalid replication synchronous.standbyUnavailableSeconds: ${sync.standbyUnavailableSeconds}. Must be a positive integer.`,

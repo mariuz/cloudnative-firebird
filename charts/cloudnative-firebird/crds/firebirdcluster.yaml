@@ -530,7 +530,35 @@ spec:
                     synchronous:
                       description: Synchronous replication settings (mode sync)
                       type: object
+                      x-kubernetes-validations:
+                        - rule: "!(has(self.podFailureDomainKeys) && has(self.nodeFailureDomainKeys))"
+                          message: set at most one of podFailureDomainKeys and nodeFailureDomainKeys
                       properties:
+                        podFailureDomainKeys:
+                          description: >-
+                            Labels of the instance pods whose values make a failure domain: a standby
+                            is chosen outside the primary's failure domain when a ready replica there
+                            can be attached, the usual choice otherwise
+                          type: array
+                          minItems: 1
+                          maxItems: 8
+                          items:
+                            type: string
+                            minLength: 1
+                            maxLength: 317
+                        nodeFailureDomainKeys:
+                          description: >-
+                            Labels of the instances' nodes whose values make a failure domain, e.g.
+                            topology.kubernetes.io/zone: a standby is chosen outside the primary's
+                            failure domain when a ready replica there can be attached, the usual
+                            choice otherwise
+                          type: array
+                          minItems: 1
+                          maxItems: 8
+                          items:
+                            type: string
+                            minLength: 1
+                            maxLength: 317
                         dataDurability:
                           description: >
                             required (default): while the standby is unavailable, the primary's writes

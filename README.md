@@ -145,7 +145,7 @@ and the operator Deployment pinned to the release's image. One apply installs or
 # the latest release
 kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/latest/download/cloudnative-firebird.yaml
 # a release by version
-kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/download/v0.197.0/cloudnative-firebird-0.197.0.yaml
+kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/download/v0.198.0/cloudnative-firebird-0.198.0.yaml
 ```
 
 The manifest is built by `hack/release/bundle.sh` from `config/crds` and `config/deploy` (the
@@ -163,7 +163,7 @@ optional PodMonitor (`charts/cloudnative-firebird/values.yaml`). It is pushed to
 
 ```bash
 helm install cloudnative-firebird oci://ghcr.io/mariuz/charts/cloudnative-firebird \
-  --version 0.197.0 -n cloudnative-firebird-system --create-namespace
+  --version 0.198.0 -n cloudnative-firebird-system --create-namespace
 # from a checkout
 helm install cloudnative-firebird charts/cloudnative-firebird -n cloudnative-firebird-system --create-namespace
 ```
@@ -240,7 +240,7 @@ push to `main`:
 
 | Tag | What it is |
 |-----|------------|
-| `<version>` (e.g. `0.197.0`) | A release: the operator's version (`kubectl firebird version`, `PLUGIN_VERSION` in `operator/src/plugin/cli.ts`), published once, when the version first reaches `main`, together with the git tag `v<version>` and the GitHub Release carrying the install manifest. `config/deploy/deployment.yaml` pins it, so a checkout of a release deploys that release; `hack/release/version.sh` checks both agree (also a unit test), and that ROADMAP.md has an entry marked with the version: the GitHub Release's notes are that entry (`hack/release/notes.sh`), the image with its digest and the install commands (since v0.129.0). |
+| `<version>` (e.g. `0.198.0`) | A release: the operator's version (`kubectl firebird version`, `PLUGIN_VERSION` in `operator/src/plugin/cli.ts`), published once, when the version first reaches `main`, together with the git tag `v<version>` and the GitHub Release carrying the install manifest. `config/deploy/deployment.yaml` pins it, so a checkout of a release deploys that release; `hack/release/version.sh` checks both agree (also a unit test), and that ROADMAP.md has an entry marked with the version: the GitHub Release's notes are that entry (`hack/release/notes.sh`), the image with its digest and the install commands (since v0.129.0). |
 | `latest` | The current `main`, published on every push that passed CI. |
 | `sha-<commit>` | The build of one commit of `main`. |
 
@@ -1307,6 +1307,8 @@ spec:
       standbyUnavailableSeconds: 30 # preferred only
       detachForUpdates: false       # required only: see Rolling updates below
       number: 1                     # synchronous standbys (default 1, at most instances - 1)
+      nodeFailureDomainKeys:        # standbys outside the primary's zone when possible
+        - topology.kubernetes.io/zone
 ```
 
 With `mode: sync` one replica, the **synchronous standby**, receives every change from the
@@ -1325,6 +1327,23 @@ on its own (`preferred` detaches only the one that is down, `required` blocks wr
 back), and lowering `number` detaches the highest ordinal. A failover promotes the lowest-ordinal
 ready standby. Rolling updates restart the other replicas first, then the standbys from the
 highest ordinal down, each handed over as below.
+
+**Standbys in another failure domain** (since v0.198.0, CloudNativePG 1.31's
+`podFailureDomainKeys` and `nodeFailureDomainKeys`). With `nodeFailureDomainKeys` (labels of the
+nodes, e.g. `topology.kubernetes.io/zone`) or `podFailureDomainKeys` (labels of the instance pods),
+at most one of them, the values of the keys make an instance's failure domain. A standby is chosen
+outside the primary's failure domain when a ready, caught-up replica there can be attached, the
+lowest ordinal first; otherwise the usual choice applies, so a cluster in one zone still gets a
+standby. An instance missing one of the labels, or whose node the operator cannot read, has no
+failure domain: it is not taken for another one, and a primary without one gets the usual choice.
+`status.synchronous.message` says why, e.g. `attaching db-2 as a synchronous standby (failure domain
+eu-west-1b; the primary's eu-west-1a)` or `(no ready replica outside the primary's failure domain
+eu-west-1a)`. The choice is made when a standby is attached (a new one, a handover for a rolling
+update, after a switchover or failover); an attached standby is not moved to another zone later,
+as each attach pauses writes for a moment. Spread the instances over the zones too
+(`topologySpreadConstraints`, or `podAntiAffinity` with `topologyKey: topology.kubernetes.io/zone`),
+so that one is there to choose. The operator reads nodes for this (`get` on `nodes`, in its
+ClusterRole since v0.198.0).
 
 - **Attaching** (a sync-standby Job, as soon as a replica is ready and has caught up, lowest
   ordinal first): the primary is put into full shutdown for a moment, the replica applies the

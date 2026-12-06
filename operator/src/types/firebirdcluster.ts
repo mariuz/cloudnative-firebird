@@ -986,6 +986,18 @@ export interface SynchronousReplicationConfiguration {
    * every commit is applied on all of them before it completes
    */
   number?: number;
+  /**
+   * Failure-domain-aware standbys (since v0.198.0, CloudNativePG 1.31): labels of the instance pods
+   * (e.g. a zone label of your own) whose values make a failure domain. A standby is chosen in
+   * another failure domain than the primary's when a ready replica there can be attached; otherwise
+   * the usual choice applies. At most one of podFailureDomainKeys and nodeFailureDomainKeys.
+   */
+  podFailureDomainKeys?: string[];
+  /**
+   * The same with labels of the nodes the instances run on, e.g. ["topology.kubernetes.io/zone"]:
+   * an outage of the primary's zone can then not stop the primary and its standby at once
+   */
+  nodeFailureDomainKeys?: string[];
 }
 
 /** State of synchronous replication (mode sync) */

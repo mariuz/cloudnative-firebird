@@ -28,6 +28,13 @@ rules:
       - get
       - update
       - patch
+  # the nodes' labels, for synchronous.nodeFailureDomainKeys (read only)
+  - apiGroups:
+      - ""
+    resources:
+      - nodes
+    verbs:
+      - get
   # Backup, scheduled backup and restore resources
   - apiGroups:
       - firebird.cloudnative-firebird.io
