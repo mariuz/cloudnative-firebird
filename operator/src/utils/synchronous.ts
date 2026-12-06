@@ -179,6 +179,11 @@ export interface SyncPlanInput {
    * dataDurability preferred, detached) before its restart
    */
   rollingTarget?: string;
+  /**
+   * Each instance's failure domain (synchronous.podFailureDomainKeys or nodeFailureDomainKeys:
+   * the keys' values), undefined where one of the labels is missing
+   */
+  failureDomains?: Record<string, string | undefined>;
   now: number;
 }
 
@@ -234,10 +239,49 @@ export function handoverForUpdate(input: SyncPlanInput): boolean {
 }
 
 /**
+ * The failure domain of a set of labels: the values of the keys, or undefined when one is missing
+ * (CloudNativePG 1.31 podFailureDomainKeys / nodeFailureDomainKeys)
+ */
+export function failureDomain(labels: Record<string, string> | undefined, keys: string[]): string | undefined {
+  const values = keys.map((key) => labels?.[key]);
+  return values.every((v) => v !== undefined && v !== '') ? values.join(',') : undefined;
+}
+
+/** The failure domain keys of the cluster, and whether they are node labels; undefined without */
+export function failureDomainKeys(cluster: FirebirdCluster): { keys: string[]; node: boolean } | undefined {
+  const synchronous = cluster.spec.replication?.synchronous;
+  if (synchronous?.nodeFailureDomainKeys?.length) return { keys: synchronous.nodeFailureDomainKeys, node: true };
+  if (synchronous?.podFailureDomainKeys?.length) return { keys: synchronous.podFailureDomainKeys, node: false };
+  return undefined;
+}
+
+/**
  * The replica to attach: ready, not fenced or re-seeding, caught up, not about to be restarted by
- * the rolling update; the lowest ordinal first
+ * the rolling update; the lowest ordinal first. With failure domains, one in another failure
+ * domain than the primary's first, when there is one (CloudNativePG 1.31): the constraint applies
+ * only when it can be met, so a cluster in one zone still gets a standby.
  */
 export function chooseStandby(input: SyncPlanInput, exclude: string[] = attachedStandbys(input.status)): string | undefined {
+  const candidates = standbyCandidates(input, exclude);
+  const domains = input.failureDomains;
+  const own = domains?.[input.primaryPod];
+  if (!domains || own === undefined) return candidates[0];
+  return candidates.find((pod) => domains[pod] !== undefined && domains[pod] !== own) ?? candidates[0];
+}
+
+/** Why a standby was chosen where it was, for the status message: its failure domain and the primary's */
+export function failureDomainNote(input: SyncPlanInput, standby: string): string {
+  const domains = input.failureDomains;
+  if (!domains) return '';
+  const own = domains[input.primaryPod];
+  const its = domains[standby];
+  if (own === undefined) return ` (the primary's failure domain is not known: ${input.primaryPod} lacks a failure domain label)`;
+  if (its !== undefined && its !== own) return ` (failure domain ${its}; the primary's ${own})`;
+  return ` (no ready replica outside the primary's failure domain ${own})`;
+}
+
+/** The replicas that may be attached, the lowest ordinal first */
+function standbyCandidates(input: SyncPlanInput, exclude: string[]): string[] {
   const { cluster, pods, primaryPod } = input;
   const name = cluster.metadata.name;
   return pods
@@ -258,7 +302,7 @@ export function chooseStandby(input: SyncPlanInput, exclude: string[] = attached
       );
     })
     .map((p) => p.metadata!.name!)
-    .sort((a, b) => Number(a.slice(name.length + 1)) - Number(b.slice(name.length + 1)))[0];
+    .sort((a, b) => Number(a.slice(name.length + 1)) - Number(b.slice(name.length + 1)));
 }
 
 /** Decides the next synchronous replication step */
@@ -394,7 +438,7 @@ export function planSynchronous(input: SyncPlanInput): SyncStep {
       kind: 'start',
       action: 'attach',
       standby,
-      status: { ...withoutRetry(kept), standby, phase: 'Attaching', message: `attaching ${standby} as a synchronous standby`, time: at },
+      status: { ...withoutRetry(kept), standby, phase: 'Attaching', message: `attaching ${standby} as a synchronous standby${failureDomainNote(input, standby)}`, time: at },
     };
   }
 
@@ -425,7 +469,7 @@ export function planSynchronous(input: SyncPlanInput): SyncStep {
     kind: 'start',
     action: 'attach',
     standby,
-    status: { standby, primary: primaryPod, standbys: [], phase: 'Attaching', message: `attaching ${standby} as a synchronous standby`, time: at },
+    status: { standby, primary: primaryPod, standbys: [], phase: 'Attaching', message: `attaching ${standby} as a synchronous standby${failureDomainNote(input, standby)}`, time: at },
   };
 }
 

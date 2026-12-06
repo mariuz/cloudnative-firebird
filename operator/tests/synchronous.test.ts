@@ -1,9 +1,13 @@
-import { describe, it, expect } from 'vitest';
-import { V1Job, V1Pod } from '@kubernetes/client-node';
+import { describe, it, expect, vi } from 'vitest';
+import { KubeConfig, V1Job, V1Pod } from '@kubernetes/client-node';
+import { FirebirdClusterController } from '../src/controllers/firebirdcluster.controller';
+import { validateClusterSpec } from '../src/utils/validation';
 import { FirebirdCluster, SynchronousStatus } from '../src/types';
 import {
   attachedStandbys,
   buildSyncStandbyJob,
+  failureDomain,
+  failureDomainKeys,
   planSynchronous,
   SyncPlanInput,
   synchronousMembers,
@@ -102,6 +106,102 @@ describe('planSynchronous: attaching', () => {
     expect(retry).toMatchObject({ kind: 'start', action: 'detach' });
     expect(retry.kind === 'start' && retry.status.retryAfter).toBeUndefined();
     expect(plan({ status: attaching })).toMatchObject({ kind: 'finished', status: { phase: 'Failed' } });
+  });
+});
+
+describe('planSynchronous: failure domains (podFailureDomainKeys, nodeFailureDomainKeys)', () => {
+  const zones = (primary: string | undefined, ...replicas: Array<string | undefined>) =>
+    Object.fromEntries([['db-0', primary], ...replicas.map((z, i) => [`db-${i + 1}`, z])]);
+
+  it("attaches a standby outside the primary's failure domain first, the lowest ordinal there", () => {
+    const pods = [pod('db-0'), pod('db-1'), pod('db-2'), pod('db-3')];
+    const cluster = makeCluster({ synchronous: { nodeFailureDomainKeys: ['topology.kubernetes.io/zone'] } }, 4);
+    const step = plan({ cluster, pods, failureDomains: zones('a', 'a', 'b', 'c') });
+    expect(step).toMatchObject({ kind: 'start', action: 'attach', standby: 'db-2' });
+    expect(step.kind === 'start' && step.status.message).toBe('attaching db-2 as a synchronous standby (failure domain b; the primary\'s a)');
+  });
+
+  it('falls back to the usual choice when no ready replica is outside it, or a domain is unknown', () => {
+    const cluster = makeCluster({ synchronous: { podFailureDomainKeys: ['zone'] } });
+    // every replica in the primary's zone: still a standby, said so
+    const same = plan({ cluster, failureDomains: zones('a', 'a', 'a') });
+    expect(same).toMatchObject({ kind: 'start', standby: 'db-1' });
+    expect(same.kind === 'start' && same.status.message).toContain('no ready replica outside the primary\'s failure domain a');
+    // the other zone's replica is not ready, or has not caught up
+    expect(plan({ cluster, pods: [pod('db-0'), pod('db-1'), pod('db-2', false)], failureDomains: zones('a', 'a', 'b') })).toMatchObject({ standby: 'db-1' });
+    expect(plan({ cluster, pods: [pod('db-0'), pod('db-1'), pod('db-2', true, '120')], failureDomains: zones('a', 'a', 'b') })).toMatchObject({ standby: 'db-1' });
+    // a replica without the label is not taken for another domain; a primary without it: no preference
+    expect(plan({ cluster, failureDomains: zones('a', undefined, 'b') })).toMatchObject({ standby: 'db-2' });
+    expect(plan({ cluster, failureDomains: zones('a', 'a', undefined) })).toMatchObject({ standby: 'db-1' });
+    const unknown = plan({ cluster, failureDomains: zones(undefined, 'a', 'b') });
+    expect(unknown).toMatchObject({ standby: 'db-1' });
+    expect(unknown.kind === 'start' && unknown.status.message).toContain('the primary\'s failure domain is not known');
+    // without keys, nothing changes
+    expect(plan({ failureDomains: undefined })).toMatchObject({ standby: 'db-1', status: { message: 'attaching db-1 as a synchronous standby' } });
+  });
+
+  it("takes the second standby outside the primary's domain too (synchronous.number 2)", () => {
+    const cluster = makeCluster({ synchronous: { number: 2, podFailureDomainKeys: ['zone'] } }, 4);
+    const pods = [pod('db-0'), pod('db-1'), pod('db-2'), pod('db-3')];
+    const one: SynchronousStatus = { standby: 'db-2', primary: 'db-0', standbys: ['db-2'], phase: 'Attached', time: ago(600) };
+    expect(plan({ cluster, pods, status: one, failureDomains: zones('a', 'a', 'b', 'c') })).toMatchObject({ kind: 'start', standby: 'db-3' });
+  });
+
+  it('reads a failure domain from every key, and the keys from the spec', () => {
+    expect(failureDomain({ zone: 'a', rack: '7' }, ['zone', 'rack'])).toBe('a,7');
+    expect(failureDomain({ zone: 'a' }, ['zone', 'rack'])).toBeUndefined();
+    expect(failureDomain({ zone: '' }, ['zone'])).toBeUndefined();
+    expect(failureDomain(undefined, ['zone'])).toBeUndefined();
+    expect(failureDomainKeys(makeCluster({ synchronous: { nodeFailureDomainKeys: ['topology.kubernetes.io/zone'] } }))).toEqual({ keys: ['topology.kubernetes.io/zone'], node: true });
+    expect(failureDomainKeys(makeCluster({ synchronous: { podFailureDomainKeys: ['zone'] } }))).toEqual({ keys: ['zone'], node: false });
+    expect(failureDomainKeys(makeCluster())).toBeUndefined();
+  });
+});
+
+describe('failure domains in the controller', () => {
+  const controllerWith = (readNode: ReturnType<typeof vi.fn>) => {
+    const kubeConfig = new KubeConfig();
+    vi.spyOn(kubeConfig, 'makeApiClient').mockReturnValue(new Proxy({}, { get: (_t, p: string) => (p === 'readNode' ? readNode : vi.fn()) }) as never);
+    return new FirebirdClusterController(kubeConfig) as unknown as {
+      failureDomains(c: FirebirdCluster, pods: V1Pod[], log: { warn: () => void }): Promise<Record<string, string | undefined> | undefined>;
+    };
+  };
+  const placed = (name: string, node?: string, labels: Record<string, string> = {}): V1Pod => ({ ...pod(name), metadata: { ...pod(name).metadata, labels }, spec: { containers: [], nodeName: node } });
+  const log = { warn: vi.fn() };
+
+  it('reads each node once for nodeFailureDomainKeys; a pod not scheduled, or a node it cannot read, has none', async () => {
+    const zoneOf: Record<string, string> = { n1: 'a', n2: 'b' };
+    const readNode = vi.fn().mockImplementation(async ({ name }: { name: string }) => {
+      if (!zoneOf[name]) throw Object.assign(new Error('forbidden'), { code: 403 });
+      return { metadata: { labels: { 'topology.kubernetes.io/zone': zoneOf[name] } } };
+    });
+    const cluster = makeCluster({ synchronous: { nodeFailureDomainKeys: ['topology.kubernetes.io/zone'] } }, 5);
+    const domains = await controllerWith(readNode).failureDomains(
+      cluster,
+      [placed('db-0', 'n1'), placed('db-1', 'n1'), placed('db-2', 'n2'), placed('db-3'), placed('db-4', 'n9')],
+      log,
+    );
+    expect(domains).toEqual({ 'db-0': 'a', 'db-1': 'a', 'db-2': 'b', 'db-3': undefined, 'db-4': undefined });
+    expect(readNode.mock.calls.map((c) => c[0].name)).toEqual(['n1', 'n2', 'n9']);
+  });
+
+  it("reads the pods' labels for podFailureDomainKeys, and nothing without keys", async () => {
+    const readNode = vi.fn();
+    const cluster = makeCluster({ synchronous: { podFailureDomainKeys: ['zone'] } });
+    const domains = await controllerWith(readNode).failureDomains(cluster, [placed('db-0', 'n1', { zone: 'a' }), placed('db-1', 'n1', { zone: 'b' }), placed('db-2', 'n2')], log);
+    expect(domains).toEqual({ 'db-0': 'a', 'db-1': 'b', 'db-2': undefined });
+    expect(readNode).not.toHaveBeenCalled();
+    expect(await controllerWith(readNode).failureDomains(makeCluster(), [placed('db-0', 'n1')], log)).toBeUndefined();
+  });
+
+  it('refuses both kinds of keys, and keys that are not label keys', () => {
+    expect(() => validateClusterSpec(makeCluster({ synchronous: { podFailureDomainKeys: ['zone'], nodeFailureDomainKeys: ['topology.kubernetes.io/zone'] } }))).toThrow(
+      'set at most one of podFailureDomainKeys and nodeFailureDomainKeys',
+    );
+    for (const keys of [[], ['has space'], ['/zone'], ['a/b/c']]) {
+      expect(() => validateClusterSpec(makeCluster({ synchronous: { nodeFailureDomainKeys: keys } })), JSON.stringify(keys)).toThrow('must list label keys');
+    }
+    expect(() => validateClusterSpec(makeCluster({ synchronous: { nodeFailureDomainKeys: ['topology.kubernetes.io/zone', 'kubernetes.io/hostname'] } }))).not.toThrow();
   });
 });
 

@@ -93,6 +93,9 @@ Planned 2026-11-19, after the Rust agent (docs/rust-agent-roadmap.md) was done, 
   A restart of the only replica in `required` mode blocks writes by definition; since v0.73.0
   `detachForUpdates` lets rolling updates detach it first (asynchronous commits meanwhile), while
   other restarts (crash, drain) still block writes until it is back.
+  Standbys are chosen outside the primary's failure domain since v0.198.0 (`nodeFailureDomainKeys`,
+  `podFailureDomainKeys`); an attached standby is not moved to another zone later (a handover
+  would pause writes twice), which a periodic rebalance with a window could do.
 - [ ] **Firebird internal formats**: seeding writes the replica control file
   (`ControlFile::DataV1` in `src/remote/server/ReplServer.cpp`) and switchover writes the
   `HDR_repl_seq` header clump (`src/jrd/ods.h`). Verified for Firebird 4.0.7 (ODS 13.0), 5.0.4

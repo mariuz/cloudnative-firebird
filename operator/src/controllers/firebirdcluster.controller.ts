@@ -142,6 +142,8 @@ import {
 import {
   SyncPlanInput,
   attachedStandbys,
+  failureDomain,
+  failureDomainKeys,
   syncUnsupportedReason,
   buildSyncStandbyJob,
   handoverForUpdate,
@@ -3415,6 +3417,41 @@ export class FirebirdClusterController {
    * server when its puller last reached it (PRIMARYSEEN).
    */
 /** Whether an instance reports itself as the primary (POSITION "OK primary": promoted in place) */
+  /**
+   * Each instance's failure domain for the choice of synchronous standbys (podFailureDomainKeys:
+   * the pods' labels; nodeFailureDomainKeys: their nodes', each node read once), or undefined
+   * without keys. A node that cannot be read, or a pod not scheduled yet, has none.
+   */
+  private async failureDomains(cluster: FirebirdCluster, pods: V1Pod[], log: Logger): Promise<Record<string, string | undefined> | undefined> {
+    const domainKeys = failureDomainKeys(cluster);
+    if (!domainKeys) return undefined;
+    const domains: Record<string, string | undefined> = {};
+    const nodeLabels = new Map<string, Record<string, string> | undefined>();
+    for (const pod of pods) {
+      const podName = pod.metadata?.name;
+      if (!podName) continue;
+      let labels = pod.metadata?.labels;
+      if (domainKeys.node) {
+        const node = pod.spec?.nodeName;
+        if (!node) {
+          domains[podName] = undefined;
+          continue;
+        }
+        if (!nodeLabels.has(node)) {
+          try {
+            nodeLabels.set(node, (await this.coreApi.readNode({ name: node })).metadata?.labels);
+          } catch (err) {
+            log.warn({ node, err: (err as Error).message }, 'Cannot read the node of an instance: its failure domain is not known');
+            nodeLabels.set(node, undefined);
+          }
+        }
+        labels = nodeLabels.get(node);
+      }
+      domains[podName] = failureDomain(labels, domainKeys.keys);
+    }
+    return domains;
+  }
+
   private async promotedInPlace(cluster: FirebirdCluster, pod: string): Promise<boolean> {
     const token = await this.superuserPassword(cluster);
     if (token === undefined) return false;
@@ -3534,6 +3571,7 @@ export class FirebirdClusterController {
     const engine = synchronousMode(cluster) || stored ? await this.engineVersion(cluster, primaryObj) : undefined;
     const unsupported = syncUnsupportedReason(engine);
     const input: SyncPlanInput = {
+      failureDomains: synchronousMode(cluster) ? await this.failureDomains(cluster, pods, log) : undefined,
       cluster,
       primaryPod,
       pods,
