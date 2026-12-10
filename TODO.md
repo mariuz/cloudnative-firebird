@@ -116,13 +116,15 @@ Planned 2026-11-19, after the Rust agent (docs/rust-agent-roadmap.md) was done, 
 
 ## Backups and restore
 
-- [ ] **Scheduled restore drills**: a schedule (on `FirebirdScheduledBackup`, or a resource of its
-  own) that restores the latest completed backup into a throwaway database (a `FirebirdRestore`
-  with its own `targetDatabase`, or a short-lived single-instance cluster for physical and volume
-  snapshot backups), runs a check (row counts of chosen tables, or `gfix -v -full`), records the
-  outcome in the backup's and the cluster's status (`lastRestoreDrill`) with an event and a metric,
-  and removes what it restored. `verify: true` reads a logical backup back already; a drill shows
-  the whole chain restores, PITR journals included.
+- [x] **Scheduled restore drills of logical backups** (v0.199.0): `restoreDrill.schedule` on a
+  logical `FirebirdScheduledBackup` restores the series' newest backup in a Job of its own (embedded
+  `gbak -c`, then `gfix -v -full`), and records the outcome in `status.restoreDrill`, as an event
+  and as metrics.
+
+- [ ] **Restore drills of physical, PITR and volume snapshot backups**: restore the whole chain
+  (an `nbackup` chain, a PITR base with its journals up to a target, a volume snapshot) into a
+  short-lived single-instance cluster, run a check (`gfix -v -full`, row counts of chosen tables),
+  record it like the logical drills, and delete the cluster.
 
 ## Users
 

@@ -177,6 +177,13 @@ export function recordPromotion(cluster: FirebirdCluster, kind: 'switchover' | '
   }
 }
 
+/** A restore drill's outcome (FirebirdScheduledBackup spec.restoreDrill) */
+export function recordRestoreDrill(namespace: string, scheduledBackup: string, cluster: string, ok: boolean, at: number): void {
+  const labels = { namespace, scheduled_backup: scheduledBackup, cluster };
+  metrics.set('firebird_restore_drill_last_outcome', 'Outcome of the schedule\'s last restore drill: 1 when its backup restored and validated, 0 when not', labels, ok ? 1 : 0);
+  if (ok) metrics.max('firebird_restore_drill_last_success_timestamp_seconds', 'When the schedule\'s last successful restore drill ended (Unix seconds)', labels, Math.floor(at / 1000));
+}
+
 /**
  * Records a finished backup of a cluster: the time of its last successful backup (its completion
  * time) and of its last failed one (when it started, or was created if it never started). Taken

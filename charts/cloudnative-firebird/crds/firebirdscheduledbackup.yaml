@@ -65,6 +65,8 @@ spec:
                   message: a volumeSnapshot backup copies the primary's whole volume (no s3 or level)
                 - rule: "!has(self.database) || !has(self.type) || self.type != 'volumeSnapshot'"
                   message: a volumeSnapshot covers the whole volume, not one FirebirdDatabase (spec.database)
+                - rule: "!has(self.restoreDrill) || !has(self.type) || self.type == 'logical'"
+                  message: restore drills are supported for logical backups only
               required:
                 - clusterName
                 - schedule
@@ -134,6 +136,18 @@ spec:
                     Restore each backup into a scratch database and validate it (gbak -c, then a full
                     validation); the backup fails when it does not restore or validate. Logical backups only.
                   type: boolean
+                restoreDrill:
+                  description: >-
+                    Restore the newest backup of the schedule on its own schedule, in a Job of its own (gbak -c into
+                    a scratch database with the embedded engine, then a full validation); the outcome is recorded in
+                    status.restoreDrill, as an event and as metrics. Logical backups to an object store or server-side.
+                  type: object
+                  required: [schedule]
+                  properties:
+                    schedule:
+                      description: Cron schedule of the drills (e.g. "0 4 * * 0")
+                      type: string
+                      minLength: 9
                 database:
                   description: >-
                     A FirebirdDatabase of the cluster (its name) to back up instead of the cluster
@@ -270,3 +284,41 @@ spec:
                   description: The next scheduled time (UTC); unset while the schedule is suspended
                   type: string
                   format: date-time
+                restoreDrill:
+                  description: The restore drills of spec.restoreDrill
+                  type: object
+                  properties:
+                    lastScheduleTime:
+                      type: string
+                      format: date-time
+                    nextScheduleTime:
+                      type: string
+                      format: date-time
+                    lastJobName:
+                      description: The last drill Job
+                      type: string
+                    lastSuccessfulTime:
+                      description: When the last successful drill finished
+                      type: string
+                      format: date-time
+                    lastResult:
+                      description: The outcome of the last finished drill
+                      type: object
+                      properties:
+                        jobName:
+                          type: string
+                        time:
+                          type: string
+                          format: date-time
+                        outcome:
+                          type: string
+                          enum: [Succeeded, Failed]
+                        backup:
+                          description: The restored backup file
+                          type: string
+                        durationSeconds:
+                          type: integer
+                        restoredBytes:
+                          type: integer
+                        message:
+                          type: string

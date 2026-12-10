@@ -685,6 +685,7 @@ export function validateScheduledBackupSpec(scheduledBackup: {
     target?: string;
     verify?: boolean;
     database?: string;
+    restoreDrill?: { schedule: string };
   };
 }): void {
   if (!scheduledBackup.spec?.clusterName || scheduledBackup.spec.clusterName.trim() === '') {
@@ -714,6 +715,20 @@ export function validateScheduledBackupSpec(scheduledBackup: {
   validateRetention('spec', scheduledBackup.spec.retentionPolicy);
   validateTarget('spec', scheduledBackup.spec.target);
   validateBackupDatabase('spec', scheduledBackup.spec.type, scheduledBackup.spec.database);
+  const drill = scheduledBackup.spec.restoreDrill;
+  if (drill !== undefined) {
+    if ((scheduledBackup.spec.type ?? 'logical') !== 'logical') {
+      throw new ValidationError('spec.restoreDrill is supported for logical backups only');
+    }
+    if (typeof drill?.schedule !== 'string' || drill.schedule.trim() === '') {
+      throw new ValidationError('spec.restoreDrill.schedule is required');
+    }
+    try {
+      parseCron(drill.schedule);
+    } catch (err) {
+      throw new ValidationError(`Invalid spec.restoreDrill.schedule: ${(err as Error).message}`);
+    }
+  }
 }
 
 /**

@@ -1,0 +1,11 @@
+# expect: restore drills are supported for logical backups only
+apiVersion: firebird.cloudnative-firebird.io/v1
+kind: FirebirdScheduledBackup
+metadata:
+  name: drill-physical
+spec:
+  clusterName: my-cluster
+  schedule: "0 2 * * *"
+  type: physical
+  restoreDrill:
+    schedule: "0 4 * * 0"

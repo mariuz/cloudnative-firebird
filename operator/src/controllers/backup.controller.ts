@@ -1,4 +1,4 @@
-import { recordBackupOutcome } from '../utils/metrics';
+import { recordBackupOutcome, recordRestoreDrill } from '../utils/metrics';
 import { objectStoreOf } from '../utils/object-store';
 import { withInheritedMetadata } from '../utils/pod-settings';
 import { clusterStoppedReason } from '../utils/major-upgrade';
@@ -42,8 +42,11 @@ import {
   BackupSource,
   backupLocation,
   buildBackupJob,
+  buildRestoreDrillJob,
   buildRestoreJob,
   buildScheduledBackupCronJob,
+  parseRestoreDrillOutcome,
+  RESTORE_DRILL_LABEL,
   jobBackupType,
   jobOutcome,
   onDemandBackupFileName,
@@ -90,6 +93,7 @@ import {
   FirebirdDatabase,
   FirebirdScheduledBackup,
   FirebirdRestore,
+  RestoreDrillStatus,
   reconciliationDisabled,
   S3BackupConfiguration,
 } from '../types';
@@ -419,12 +423,90 @@ export class FirebirdBackupController {
     }
 
     const iso = (d?: Date | string) => (d ? new Date(d).toISOString() : undefined);
+    const restoreDrill = await this.reconcileRestoreDrill(scheduledBackup, cluster, log);
     await this.updateScheduledBackupStatus(scheduledBackup, {
       cronJobName: cronName,
       lastScheduleTime: iso(current.status?.lastScheduleTime),
       lastSuccessfulTime: iso(current.status?.lastSuccessfulTime),
       ...scheduleCheck(scheduledBackup.spec, new Date()),
+      restoreDrill,
     });
+  }
+
+  /**
+   * Restore drills (spec.restoreDrill): records the outcome of the last drill's Job once it ended,
+   * then starts the drill due since the last one, unless the schedule is suspended, the cluster
+   * stopped, or a drill still runs. Times missed while the operator was down collapse into one.
+   */
+  private async reconcileRestoreDrill(scheduled: FirebirdScheduledBackup, cluster: FirebirdCluster, log: Log): Promise<RestoreDrillStatus | undefined> {
+    const { name, namespace = 'default' } = scheduled.metadata;
+    const drill = scheduled.spec.restoreDrill;
+    if (!drill) return undefined;
+    const status: RestoreDrillStatus = { ...(scheduled.status?.restoreDrill ?? {}) };
+    const now = new Date();
+    const jobs = (await this.batchApi.listNamespacedJob({ namespace, labelSelector: `${RESTORE_DRILL_LABEL}=${labelValue(name)}` })).items;
+    const ended = (job: V1Job) => (job.status?.conditions ?? []).some((c) => (c.type === 'Complete' || c.type === 'Failed') && c.status === 'True');
+
+    // the last drill's outcome, once
+    const last = jobs.find((j) => j.metadata?.name === status.lastJobName);
+    if (last && ended(last) && status.lastResult?.jobName !== status.lastJobName) {
+      const jobName = last.metadata!.name!;
+      const pods = (await this.coreApi.listNamespacedPod({ namespace, labelSelector: `job-name=${jobName}` })).items;
+      const messages = pods.flatMap((p) => [...(p.status?.initContainerStatuses ?? []), ...(p.status?.containerStatuses ?? [])])
+        .map((c) => c.state?.terminated?.message)
+        .filter((m): m is string => Boolean(m));
+      const outcome = messages.map(parseRestoreDrillOutcome).find((o) => o !== undefined && !o.ok) ?? messages.map(parseRestoreDrillOutcome).find((o) => o !== undefined);
+      const succeeded = (last.status?.conditions ?? []).some((c) => c.type === 'Complete' && c.status === 'True') && outcome?.ok === true;
+      const time = new Date(last.status?.completionTime ?? (last.status?.conditions ?? []).find((c) => c.status === 'True')?.lastTransitionTime ?? now).toISOString();
+      const message = succeeded
+        ? `${outcome!.backup} restored${outcome!.restoredBytes !== undefined ? ` (${outcome!.restoredBytes} bytes)` : ''} and validated${outcome!.durationSeconds !== undefined ? ` in ${outcome!.durationSeconds}s` : ''}`
+        : `${outcome?.backup ? `${outcome.backup}: ` : ''}${outcome?.reason ?? `the drill Job ${jobName} failed (see its logs)`}`;
+      status.lastResult = {
+        jobName,
+        time,
+        outcome: succeeded ? 'Succeeded' : 'Failed',
+        ...(outcome?.backup ? { backup: outcome.backup } : {}),
+        ...(succeeded && outcome?.durationSeconds !== undefined ? { durationSeconds: outcome.durationSeconds } : {}),
+        ...(succeeded && outcome?.restoredBytes !== undefined ? { restoredBytes: outcome.restoredBytes } : {}),
+        message,
+      };
+      if (succeeded) status.lastSuccessfulTime = time;
+      recordRestoreDrill(namespace, name, scheduled.spec.clusterName, succeeded, Date.parse(time));
+      if (succeeded) log.info({ job: jobName, message }, 'Restore drill succeeded');
+      else log.warn({ job: jobName, message }, 'Restore drill failed');
+      await this.event(
+        scheduled,
+        'FirebirdScheduledBackup',
+        succeeded ? 'Normal' : 'Warning',
+        succeeded ? EventReason.RestoreDrillSucceeded : EventReason.RestoreDrillFailed,
+        `restore drill: ${message}`,
+      );
+    }
+
+    const paused = scheduled.spec.suspend || cluster.spec.hibernated;
+    if (!paused) {
+      const created = scheduled.metadata.creationTimestamp ? new Date(scheduled.metadata.creationTimestamp) : now;
+      const due = latestCronTime(drill.schedule, status.lastScheduleTime ? new Date(status.lastScheduleTime) : created, now);
+      if (due) {
+        const running = jobs.find((j) => !ended(j));
+        if (running) {
+          log.info({ running: running.metadata?.name }, 'Restore drill skipped: the previous one is still running');
+        } else {
+          const body = withInheritedMetadata(cluster, buildRestoreDrillJob(scheduled, cluster, due, await this.primaryPod(cluster)));
+          try {
+            await this.batchApi.createNamespacedJob({ namespace, body });
+            log.info({ job: body.metadata!.name }, 'Restore drill started');
+            await this.event(scheduled, 'FirebirdScheduledBackup', 'Normal', EventReason.RestoreDrillStarted, `restore drill started (Job ${body.metadata!.name})`);
+          } catch (err) {
+            if (statusCode(err) !== 409) throw err;
+          }
+          status.lastJobName = body.metadata!.name;
+        }
+        status.lastScheduleTime = due.toISOString();
+      }
+    }
+    status.nextScheduleTime = paused ? undefined : nextCronTime(drill.schedule, now)?.toISOString();
+    return Object.fromEntries(Object.entries(status).filter(([, v]) => v !== undefined)) as RestoreDrillStatus;
   }
 
   /**

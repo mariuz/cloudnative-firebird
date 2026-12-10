@@ -145,7 +145,7 @@ and the operator Deployment pinned to the release's image. One apply installs or
 # the latest release
 kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/latest/download/cloudnative-firebird.yaml
 # a release by version
-kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/download/v0.198.0/cloudnative-firebird-0.198.0.yaml
+kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/download/v0.199.0/cloudnative-firebird-0.199.0.yaml
 ```
 
 The manifest is built by `hack/release/bundle.sh` from `config/crds` and `config/deploy` (the
@@ -163,7 +163,7 @@ optional PodMonitor (`charts/cloudnative-firebird/values.yaml`). It is pushed to
 
 ```bash
 helm install cloudnative-firebird oci://ghcr.io/mariuz/charts/cloudnative-firebird \
-  --version 0.198.0 -n cloudnative-firebird-system --create-namespace
+  --version 0.199.0 -n cloudnative-firebird-system --create-namespace
 # from a checkout
 helm install cloudnative-firebird charts/cloudnative-firebird -n cloudnative-firebird-system --create-namespace
 ```
@@ -240,7 +240,7 @@ push to `main`:
 
 | Tag | What it is |
 |-----|------------|
-| `<version>` (e.g. `0.198.0`) | A release: the operator's version (`kubectl firebird version`, `PLUGIN_VERSION` in `operator/src/plugin/cli.ts`), published once, when the version first reaches `main`, together with the git tag `v<version>` and the GitHub Release carrying the install manifest. `config/deploy/deployment.yaml` pins it, so a checkout of a release deploys that release; `hack/release/version.sh` checks both agree (also a unit test), and that ROADMAP.md has an entry marked with the version: the GitHub Release's notes are that entry (`hack/release/notes.sh`), the image with its digest and the install commands (since v0.129.0). |
+| `<version>` (e.g. `0.199.0`) | A release: the operator's version (`kubectl firebird version`, `PLUGIN_VERSION` in `operator/src/plugin/cli.ts`), published once, when the version first reaches `main`, together with the git tag `v<version>` and the GitHub Release carrying the install manifest. `config/deploy/deployment.yaml` pins it, so a checkout of a release deploys that release; `hack/release/version.sh` checks both agree (also a unit test), and that ROADMAP.md has an entry marked with the version: the GitHub Release's notes are that entry (`hack/release/notes.sh`), the image with its digest and the install commands (since v0.129.0). |
 | `latest` | The current `main`, published on every push that passed CI. |
 | `sha-<commit>` | The build of one commit of `main`. |
 
@@ -922,6 +922,8 @@ alerting on it needs no exporter sidecar:
 | `firebird_cluster_phase` | `namespace`, `cluster`, `phase` | 1 for the cluster's current phase (one series: `Running`, `Hibernated`, `Paused`, `Degraded` and the others), v0.174.0 |
 | `firebird_backup_last_success_timestamp_seconds` | `namespace`, `cluster` | When the cluster's last successful backup completed (Unix seconds), from the backups' status, v0.174.0 |
 | `firebird_backup_last_failure_timestamp_seconds` | `namespace`, `cluster` | When the cluster's last failed backup started (or was created), v0.174.0 |
+| `firebird_restore_drill_last_outcome` | `namespace`, `scheduled_backup`, `cluster` | 1 when the schedule's last restore drill restored and validated its backup, 0 when not, v0.199.0 |
+| `firebird_restore_drill_last_success_timestamp_seconds` | `namespace`, `scheduled_backup`, `cluster` | When the schedule's last successful restore drill ended (Unix seconds), v0.199.0 |
 
 A replica that cannot be measured has no lag series (alert on `absent()` or on
 `firebird_cluster_ready_instances`); the series of a deleted cluster are dropped.
@@ -1662,6 +1664,39 @@ spec:
   backupName: before-upgrade  # or backupPath (+ s3 and/or incrementalBackupPaths for nbackup chains)
   targetDatabase: before-upgrade.fdb
 ```
+
+**Restore drills** (since v0.199.0). `verify` checks each backup as it is taken; a drill checks,
+later and on its own schedule, that what the schedule keeps still restores. `restoreDrill` on a
+logical `FirebirdScheduledBackup` (to an object store, or server-side) starts a Job at each time of
+its cron schedule: it takes the newest backup of the schedule's series
+(`backup-<schedule>-<timestamp>.fbk`), copies it into the Job's work volume (from the bucket, or
+from the primary through its segment server), restores it there with the embedded engine
+(`gbak -c`) and runs a full validation (`gfix -v -full`), then removes both. Nothing is restored on
+the instances; the work volume needs room for the backup and the restored database.
+
+```yaml
+apiVersion: firebird.cloudnative-firebird.io/v1
+kind: FirebirdScheduledBackup
+metadata:
+  name: nightly
+spec:
+  clusterName: my-cluster
+  schedule: "0 2 * * *"
+  retentionPolicy: 30d
+  restoreDrill:
+    schedule: "0 4 * * 0"     # Sundays at 04:00 UTC
+```
+
+The outcome is recorded in `status.restoreDrill` (`lastScheduleTime`, `nextScheduleTime`,
+`lastJobName`, `lastSuccessfulTime`, and `lastResult`: the Job, when it ended, `Succeeded` or
+`Failed`, the backup, how long it took and the restored database's size, or why it failed: no
+backup of the series, one that cannot be fetched, does not restore or does not validate), as a
+`RestoreDrillSucceeded` or `RestoreDrillFailed` (warning) event, and as the metrics
+`firebird_restore_drill_last_outcome` and `firebird_restore_drill_last_success_timestamp_seconds`.
+A drill is skipped while the previous one runs, and none starts while the schedule is suspended or
+the cluster hibernated; a failed drill is not retried (the Job's `backoffLimit` is 0) and finished
+Jobs are deleted after a week. Physical, PITR and volume snapshot schedules are refused (CRD rule
+and webhook); drills of those remain in TODO.md.
 
 The status of each resource follows its Job (`Running`/`Restoring`, then `Completed` or
 `Failed`); a backup reports its `location`. A restore always creates a **new database file**
@@ -2612,6 +2647,7 @@ The operator records Kubernetes events on its resources (CloudNativePG 1.29 / 1.
 |---|---|
 | `FirebirdCluster` | `ImageCatalogChanged`, `ImageCatalogUnresolved` (warning); `ManagedServiceConflict` (warning); `SwitchoverStarted`, `SwitchoverPromoting`, `SwitchoverCompleted`, `SwitchoverFailed` (warning); `PrimaryNotReady`, `FailoverStarted`, `FailingOver`, `FailoverFailed` (warnings), `FailoverCancelled`, `FailoverCompleted`, `PrimaryRejoined`, `PrimaryLeaseHeld`, `PrimaryLeaseDefaulted`, `PodAntiAffinityDefaulted`, `PrimaryLeaseMigrationStarted`, `PrimaryLeaseMigrated`, `PrimaryLeaseMigrationSkipped`; `SyncStandbyAttaching`, `SyncStandbyAttached`, `SyncStandbyDetaching`, `SyncStandbyDetached`, `SyncStandbyFailed` (warning); `TLSCertificateIgnored` (warning); `InstanceFenced`, `InstanceUnfenced`, `FencingFailed` (warning); `ReseedStarted`, `ReseedCompleted`; `RollingUpdate`, `RollingUpdateCompleted`; `ReplicaLagging`, `JournalBehindReplicas`, `PromotionHeaderRetried` (warnings); `VolumeResizing`, `VolumeResizeFailed` (warning); `ReplicaClusterRepositioning`, `ReplicaClusterFollowFailed` (warning), `ReplicaClusterPromoting`, `ReplicaClusterPromoted`; `ImageCheckStarted`, `ImageChecked`, `ImageRefused` (warning); `MajorUpgradeStarted`, `MajorUpgradeConverting`, `MajorUpgradeStarting`, `MajorUpgradeCompleted`, `MajorUpgradeFailed` (warning), `MajorUpgradeAbandoned`; `ReconcileFailed` (warning) |
 | `FirebirdBackup` | `BackupStarted`, `BackupCompleted`, `BackupFailed` (warning) |
+| `FirebirdScheduledBackup` | `ScheduleSuspended`, `ScheduleResumed`; `RestoreDrillStarted`, `RestoreDrillSucceeded`, `RestoreDrillFailed` (warning) |
 | `FirebirdRestore` | `RestoreStarted`, `RestoreCompleted`, `RestoreFailed` (warning) |
 | `FirebirdUser` | `UserApplied`, `UserFailed` (warning), `UserDropped` |
 | `FirebirdRole` | `RoleApplied`, `RoleFailed` (warning), `RoleDropped` |
