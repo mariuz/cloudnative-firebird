@@ -1,4 +1,5 @@
 import { clusterImage } from './image-catalog';
+import { createHash } from 'crypto';
 import { AGENT_PATH } from './agent';
 import {
   agentClientContainer,
@@ -470,6 +471,142 @@ function serverSideVerifyScript(): string {
     `if [ $valid -ne 0 ] || echo "$out" | grep -qi 'errors found'; then echo "backup $f does not validate"; exit 1; fi; ` +
     `echo "backup $f restored and validated"`
   );
+}
+
+/** A label value of at most 63 characters: the name, or its start and a hash */
+export function labelValue(name: string): string {
+  if (name.length <= 63) return name;
+  return `${name.slice(0, 54).replace(/[-._]+$/, '')}-${createHash('sha256').update(name).digest('hex').slice(0, 8)}`;
+}
+
+/** Label of a restore drill's Job: the FirebirdScheduledBackup it drills */
+export const RESTORE_DRILL_LABEL = `${API_GROUP}/restore-drill`;
+
+/** Name of the restore drill Job due at `at`: drill-<schedule>-<YYYYMMDDHHMM>, at most 63 characters */
+export function restoreDrillJobName(scheduledBackupName: string, at: Date): string {
+  const stamp = at.toISOString().replace(/[-:T]/g, '').slice(0, 12);
+  const room = 63 - 'drill--'.length - stamp.length;
+  const base =
+    scheduledBackupName.length <= room
+      ? scheduledBackupName
+      : `${scheduledBackupName.slice(0, room - 9).replace(/-+$/, '')}-${createHash('sha256').update(scheduledBackupName).digest('hex').slice(0, 8)}`;
+  return `drill-${base}-${stamp}`;
+}
+
+/**
+ * The outcome a restore drill's container writes to its termination message:
+ * "ok <backup> <seconds> <bytes>" or "failed <backup|-> <reason>"
+ */
+export function parseRestoreDrillOutcome(
+  message: string | undefined,
+): { ok: boolean; backup?: string; durationSeconds?: number; restoredBytes?: number; reason?: string } | undefined {
+  const m = /^(ok|failed) (\S+)(?: (.*))?$/s.exec((message ?? '').trim());
+  if (!m) return undefined;
+  const backup = m[2] === '-' ? undefined : m[2];
+  if (m[1] === 'failed') return { ok: false, backup, reason: m[3]?.trim() };
+  const [seconds, bytes] = (m[3] ?? '').split(' ').map(Number);
+  return {
+    ok: true,
+    backup,
+    ...(Number.isFinite(seconds) ? { durationSeconds: seconds } : {}),
+    ...(Number.isFinite(bytes) ? { restoredBytes: bytes } : {}),
+  };
+}
+
+/**
+ * The Job of one restore drill of a scheduled logical backup (spec.restoreDrill): the newest backup
+ * of the schedule's series is fetched from where the schedule keeps it (its object store, or the
+ * primary's data directory through its segment server), restored into a scratch database in this
+ * pod with the embedded engine, fully validated (gfix -v -full prints nothing for a sound
+ * database) and removed. The instances are only read from, for a backup kept on the server. The
+ * outcome goes to the termination message (parseRestoreDrillOutcome); a drill is not retried.
+ */
+export function buildRestoreDrillJob(scheduled: FirebirdScheduledBackup, cluster: FirebirdCluster, at: Date, primaryPod?: string): V1Job {
+  const { name: sbName, namespace = 'default', uid } = scheduled.metadata;
+  const spec = scheduled.spec;
+  const image = clusterImage(cluster);
+  const s3 = objectStoreOf(spec);
+  const series = sbName.replace(/[.]/g, '[.]');
+  const re = `^backup-${series}-[0-9]{8}T[0-9]{6}Z[.]fbk$`;
+  const where = s3 ? objectUri(s3, '') : `${FIREBIRD_DATA_DIR} of the primary`;
+  const labels = {
+    ...clusterLabels(spec.clusterName),
+    'app.kubernetes.io/component': 'restore-drill',
+    [RESTORE_DRILL_LABEL]: labelValue(sbName),
+  };
+  const env: V1EnvVar[] = [
+    ...superuserClientEnv(cluster),
+    { name: 'FIREBIRD_HOST', value: instanceHost(cluster, primaryPod ?? `${spec.clusterName}-0`) },
+  ];
+  // the newest backup of the series, by its timestamp (fixed-width UTC sorts as text)
+  const pick =
+    `grep -E ${shellQuote(re)} ${WORK_DIR}/all | sort | tail -n 1 > ${WORK_DIR}/.name || true; f=$(cat ${WORK_DIR}/.name); ` +
+    `if [ -z "$f" ]; then printf 'failed - no backup of %s in %s' ${shellQuote(sbName)} ${shellQuote(where)} > /dev/termination-log; ` +
+    `echo "restore drill: no backup of ${sbName} in ${where}"; exit 1; fi; `;
+  const listFailed = (what: string) =>
+    `{ printf 'failed - cannot list %s' ${shellQuote(what)} > /dev/termination-log; exit 1; }`;
+  const fetched = `echo "restore drill: fetched $f ($(stat -c %s "${WORK_DIR}/$f") bytes)"`;
+  const fetch: V1Container = s3
+    ? agentClientContainer(cluster, s3, {
+        name: 'fetch',
+        command: ['/bin/sh', '-c'],
+        args: [
+          `set -eu; ${agentObjects.list(agentObjects.key(''))} > ${WORK_DIR}/all || ${listFailed(where)}; ${pick}` +
+            `${agentObjects.get('"$f"', `"${WORK_DIR}/$f"`)} || { printf 'failed %s cannot be downloaded' "$f" > /dev/termination-log; exit 1; }; ${fetched}`,
+        ],
+        volumeMounts: [workMount, ...s3ClientMounts(s3)],
+      })
+    : {
+        name: 'fetch',
+        image,
+        command: ['/bin/sh', '-c'],
+        args: [
+          `set -eu; ${BACKUP_FILE} list > ${WORK_DIR}/all || ${listFailed(where)}; ${pick}` +
+            `${BACKUP_FILE} get "$f" "${WORK_DIR}/$f" || { printf 'failed %s cannot be copied' "$f" > /dev/termination-log; exit 1; }; ${fetched}`,
+        ],
+        env: [...env, { name: 'SEGMENT_PORT', value: String(SEGMENT_PORT) }],
+        volumeMounts: [workMount, configMount],
+      };
+  const drill =
+    `set -u; f=$(cat ${WORK_DIR}/.name); v=${WORK_DIR}/drill.fdb; start=$(date +%s); ` +
+    `fail() { printf 'failed %s %s' "$f" "$1" > /dev/termination-log; echo "restore drill: $f $1"; exit 1; }; ` +
+    `gbak -c "${WORK_DIR}/$f" "$v" || fail "does not restore"; ` +
+    `out=$(gfix -v -full "$v" 2>&1) || { echo "$out"; fail "does not validate"; }; ` +
+    `if [ -n "$out" ]; then echo "$out"; fail "does not validate"; fi; ` +
+    `size=$(stat -c %s "$v"); rm -f "$v" "${WORK_DIR}/$f"; took=$(( $(date +%s) - start )); ` +
+    `printf 'ok %s %s %s' "$f" "$took" "$size" > /dev/termination-log; ` +
+    `echo "restore drill: $f restored ($size bytes) and validated in \${took}s"`;
+  const podSpec = jobPodSpec(cluster, {
+    restartPolicy: 'Never',
+    initContainers: [fetch],
+    containers: [
+      {
+        name: 'drill',
+        image,
+        command: ['/bin/sh', '-c'],
+        args: [drill],
+        env,
+        volumeMounts: [workMount],
+      },
+    ],
+    volumes: [workVolume, ...(s3 ? s3ClientVolumes(s3) : [configVolume(cluster)])],
+  });
+  return {
+    apiVersion: 'batch/v1',
+    kind: 'Job',
+    metadata: {
+      name: restoreDrillJobName(sbName, at),
+      namespace,
+      labels,
+      ownerReferences: [ownerReference('FirebirdScheduledBackup', sbName, uid)],
+    },
+    spec: {
+      // a failed drill is a result, not something to retry; finished Jobs go after a week
+      backoffLimit: 0,
+      ttlSecondsAfterFinished: 7 * 24 * 3600,
+      template: { metadata: { labels: withObjectStoreLabels(labels, podSpec) }, spec: podSpec },
+    },
+  };
 }
 
 /** Where a backup with a fixed file name ends up */

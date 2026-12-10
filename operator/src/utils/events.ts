@@ -100,6 +100,10 @@ export const EventReason = {
   BackupFailed: 'BackupFailed',
   ScheduleSuspended: 'ScheduleSuspended',
   ScheduleResumed: 'ScheduleResumed',
+  /** Restore drills of a scheduled backup (spec.restoreDrill) */
+  RestoreDrillStarted: 'RestoreDrillStarted',
+  RestoreDrillSucceeded: 'RestoreDrillSucceeded',
+  RestoreDrillFailed: 'RestoreDrillFailed',
   RestoreStarted: 'RestoreStarted',
   RestoreCompleted: 'RestoreCompleted',
   RestoreFailed: 'RestoreFailed',

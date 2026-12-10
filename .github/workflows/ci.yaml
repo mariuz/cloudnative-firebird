@@ -3026,6 +3026,18 @@ jobs:
           echo "$listed"
           if grep -q 20200101T000000Z <<<"$listed"; then echo "the expired backup was kept"; exit 1; fi
           grep -Eq '^retention/backup-objs-sched-[0-9]{8}T[0-9]{6}Z[.]fbk$' <<<"$listed"
+          # a restore drill: the newest backup of the series restored and validated in a Job of its own
+          kubectl patch firebirdscheduledbackup objs-sched --type merge -p '{"spec":{"restoreDrill":{"schedule":"* * * * *"}}}'
+          drill() { kubectl get firebirdscheduledbackup objs-sched -o jsonpath="{.status.restoreDrill.lastResult.$1}"; }
+          timeout 420 bash -c 'until [ -n "$(kubectl get firebirdscheduledbackup objs-sched -o jsonpath="{.status.restoreDrill.lastResult.outcome}")" ]; do sleep 5; done' || {
+            kubectl get firebirdscheduledbackup objs-sched -o yaml; kubectl logs -l app.kubernetes.io/component=restore-drill --all-containers --tail=-1; exit 1; }
+          kubectl get firebirdscheduledbackup objs-sched -o jsonpath='{.status.restoreDrill}'; echo
+          [ "$(drill outcome)" = Succeeded ] || { kubectl logs job/"$(drill jobName)" --all-containers; exit 1; }
+          grep -Eq '^backup-objs-sched-[0-9]{8}T[0-9]{6}Z[.]fbk$' <<<"$(drill backup)"
+          [ "$(drill restoredBytes)" -gt 0 ]
+          kubectl get events --field-selector involvedObject.kind=FirebirdScheduledBackup,involvedObject.name=objs-sched -o jsonpath='{range .items[*]}{.reason}{"\n"}{end}' | grep -qx RestoreDrillSucceeded
+          kubectl patch firebirdscheduledbackup objs-sched --type json -p '[{"op":"remove","path":"/spec/restoreDrill"}]'
+          echo "the restore drill restored and validated $(drill backup)"
           # GCS: the logical backup, copied from Azurite through fake-gcs-server's JSON API
           azure <<'PY'
           import os, urllib.request

@@ -1,0 +1,11 @@
+# expect: valid
+apiVersion: firebird.cloudnative-firebird.io/v1
+kind: FirebirdScheduledBackup
+metadata:
+  name: drill
+spec:
+  clusterName: my-cluster
+  schedule: "0 2 * * *"
+  type: logical
+  restoreDrill:
+    schedule: "0 4 * * 0"

@@ -283,6 +283,49 @@ export interface FirebirdScheduledBackupSpec {
    * prefer-standby); restore it with a FirebirdRestore (into a new database file).
    */
   database?: string;
+  /**
+   * Scheduled restore drills (since v0.199.0): at each time of its own schedule, the newest backup
+   * of this schedule is fetched from where it is kept, restored into a scratch database and fully
+   * validated, in a Job of its own with the embedded engine (the instances are not used); the
+   * outcome is recorded in status.restoreDrill, an event and a metric. Logical backups only.
+   */
+  restoreDrill?: RestoreDrillConfiguration;
+}
+
+/** A schedule of restore drills (FirebirdScheduledBackup spec.restoreDrill) */
+export interface RestoreDrillConfiguration {
+  /** Cron schedule of the drills, UTC (e.g. "30 4 * * 0"); suspended with the backups (spec.suspend) */
+  schedule: string;
+}
+
+/** The outcome of one restore drill */
+export interface RestoreDrillResult {
+  /** The drill's Job */
+  jobName: string;
+  /** When it ended */
+  time: string;
+  outcome: 'Succeeded' | 'Failed';
+  /** The backup it restored (file or object name) */
+  backup?: string;
+  /** Seconds the restore and validation took */
+  durationSeconds?: number;
+  /** Size of the restored database */
+  restoredBytes?: number;
+  message?: string;
+}
+
+/** Restore drills of a scheduled backup */
+export interface RestoreDrillStatus {
+  /** The last time a drill was due (UTC) */
+  lastScheduleTime?: string;
+  /** The next one, unset while the schedule is suspended */
+  nextScheduleTime?: string;
+  /** The Job of the last drill started */
+  lastJobName?: string;
+  /** The outcome of the last drill that ended */
+  lastResult?: RestoreDrillResult;
+  /** When a drill last succeeded */
+  lastSuccessfulTime?: string;
 }
 
 /**
@@ -303,6 +346,8 @@ export interface FirebirdScheduledBackupStatus {
   suspended?: boolean;
   /** The next scheduled time (UTC), unset while the schedule is suspended (CloudNativePG's nextScheduleTime) */
   nextScheduleTime?: string;
+  /** Restore drills (spec.restoreDrill) */
+  restoreDrill?: RestoreDrillStatus;
 }
 
 /**

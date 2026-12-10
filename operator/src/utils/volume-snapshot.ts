@@ -10,7 +10,7 @@ import {
   RESOURCE_KIND,
   VolumeSnapshotConfiguration,
 } from '../types';
-import { instanceDataClaimName, ownerReference, retentionSeconds } from './backup';
+import { instanceDataClaimName, labelValue, ownerReference, retentionSeconds } from './backup';
 import { instanceHost, replicationDirectories, replicationEnabled } from './replication';
 import {
   clusterLabels,
@@ -88,11 +88,7 @@ export interface VolumeSnapshot {
   };
 }
 
-/** A label value of at most 63 characters: the name, or its start and a hash */
-export function labelValue(name: string): string {
-  if (name.length <= 63) return name;
-  return `${name.slice(0, 54).replace(/[-._]+$/, '')}-${createHash('sha256').update(name).digest('hex').slice(0, 8)}`;
-}
+export { labelValue } from './backup';
 
 /** A Job name of at most 63 characters (the job-name label of its pods) */
 export function boundedJobName(prefix: string, name: string, suffix = ''): string {
