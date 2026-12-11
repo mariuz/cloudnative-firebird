@@ -145,7 +145,7 @@ and the operator Deployment pinned to the release's image. One apply installs or
 # the latest release
 kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/latest/download/cloudnative-firebird.yaml
 # a release by version
-kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/download/v0.199.0/cloudnative-firebird-0.199.0.yaml
+kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/download/v0.200.0/cloudnative-firebird-0.200.0.yaml
 ```
 
 The manifest is built by `hack/release/bundle.sh` from `config/crds` and `config/deploy` (the
@@ -163,7 +163,7 @@ optional PodMonitor (`charts/cloudnative-firebird/values.yaml`). It is pushed to
 
 ```bash
 helm install cloudnative-firebird oci://ghcr.io/mariuz/charts/cloudnative-firebird \
-  --version 0.199.0 -n cloudnative-firebird-system --create-namespace
+  --version 0.200.0 -n cloudnative-firebird-system --create-namespace
 # from a checkout
 helm install cloudnative-firebird charts/cloudnative-firebird -n cloudnative-firebird-system --create-namespace
 ```
@@ -240,7 +240,7 @@ push to `main`:
 
 | Tag | What it is |
 |-----|------------|
-| `<version>` (e.g. `0.199.0`) | A release: the operator's version (`kubectl firebird version`, `PLUGIN_VERSION` in `operator/src/plugin/cli.ts`), published once, when the version first reaches `main`, together with the git tag `v<version>` and the GitHub Release carrying the install manifest. `config/deploy/deployment.yaml` pins it, so a checkout of a release deploys that release; `hack/release/version.sh` checks both agree (also a unit test), and that ROADMAP.md has an entry marked with the version: the GitHub Release's notes are that entry (`hack/release/notes.sh`), the image with its digest and the install commands (since v0.129.0). |
+| `<version>` (e.g. `0.200.0`) | A release: the operator's version (`kubectl firebird version`, `PLUGIN_VERSION` in `operator/src/plugin/cli.ts`), published once, when the version first reaches `main`, together with the git tag `v<version>` and the GitHub Release carrying the install manifest. `config/deploy/deployment.yaml` pins it, so a checkout of a release deploys that release; `hack/release/version.sh` checks both agree (also a unit test), and that ROADMAP.md has an entry marked with the version: the GitHub Release's notes are that entry (`hack/release/notes.sh`), the image with its digest and the install commands (since v0.129.0). |
 | `latest` | The current `main`, published on every push that passed CI. |
 | `sha-<commit>` | The build of one commit of `main`. |
 
@@ -1311,6 +1311,9 @@ spec:
       number: 1                     # synchronous standbys (default 1, at most instances - 1)
       nodeFailureDomainKeys:        # standbys outside the primary's zone when possible
         - topology.kubernetes.io/zone
+      rebalance:                    # optional: move standbys out of the primary's zone later
+        schedule: "0 3 * * *"       # windows' starts (UTC)
+        windowMinutes: 60
 ```
 
 With `mode: sync` one replica, the **synchronous standby**, receives every change from the
@@ -1341,11 +1344,24 @@ failure domain: it is not taken for another one, and a primary without one gets 
 `status.synchronous.message` says why, e.g. `attaching db-2 as a synchronous standby (failure domain
 eu-west-1b; the primary's eu-west-1a)` or `(no ready replica outside the primary's failure domain
 eu-west-1a)`. The choice is made when a standby is attached (a new one, a handover for a rolling
-update, after a switchover or failover); an attached standby is not moved to another zone later,
-as each attach pauses writes for a moment. Spread the instances over the zones too
+update, after a switchover or failover); by default an attached standby is not moved to another
+zone later, as each change of the standbys pauses writes for a moment. Spread the instances over the zones too
 (`topologySpreadConstraints`, or `podAntiAffinity` with `topologyKey: topology.kubernetes.io/zone`),
 so that one is there to choose. The operator reads nodes for this (`get` on `nodes`, in its
 ClusterRole since v0.198.0).
+
+**Rebalancing** (since v0.200.0). A standby can end up in the primary's zone: no replica was ready
+elsewhere when it was attached, or a switchover moved the primary next to it. `synchronous.rebalance`
+moves it in windows of your choosing: a window opens at each time of `schedule` (cron, UTC) and lasts
+`windowMinutes` (default 60). In a window, an attached standby in the primary's failure domain, or
+in none, is replaced by the replica that would be chosen now when that one is in another failure
+domain: the replacement is attached first, then the old standby detached (`detaching db-1: replaced
+by db-2 in failure domain eu-west-1b (synchronous.rebalance)`), so every commit stays synchronous
+throughout and writes pause twice, once per change. One standby is moved at a time (the highest
+ordinal first); `status.synchronous.rebalance` names the move under way, which completes even when
+the window closes. Nothing moves during a rolling update, a switchover or failover, or for a minute
+after a failed attach. It needs `podFailureDomainKeys` or `nodeFailureDomainKeys` (CRD rule and
+webhook).
 
 - **Attaching** (a sync-standby Job, as soon as a replica is ready and has caught up, lowest
   ordinal first): the primary is put into full shutdown for a moment, the replica applies the

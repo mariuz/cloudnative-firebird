@@ -171,6 +171,23 @@ export function validateClusterSpec(cluster: FirebirdCluster): void {
         throw new ValidationError(`Replication synchronous.${field} must list label keys (e.g. topology.kubernetes.io/zone).`);
       }
     }
+    if (sync?.rebalance !== undefined) {
+      if (sync.podFailureDomainKeys === undefined && sync.nodeFailureDomainKeys === undefined) {
+        throw new ValidationError('Replication synchronous.rebalance needs podFailureDomainKeys or nodeFailureDomainKeys.');
+      }
+      if (typeof sync.rebalance?.schedule !== 'string' || sync.rebalance.schedule.trim() === '') {
+        throw new ValidationError('Replication synchronous.rebalance.schedule is required.');
+      }
+      try {
+        parseCron(sync.rebalance.schedule);
+      } catch (err) {
+        throw new ValidationError(`Invalid replication synchronous.rebalance.schedule: ${(err as Error).message}`);
+      }
+      const minutes = sync.rebalance.windowMinutes;
+      if (minutes !== undefined && (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440)) {
+        throw new ValidationError(`Invalid replication synchronous.rebalance.windowMinutes: ${minutes}. Must be 1 to 1440.`);
+      }
+    }
     if (sync?.standbyUnavailableSeconds !== undefined && (!Number.isInteger(sync.standbyUnavailableSeconds) || sync.standbyUnavailableSeconds < 1)) {
       throw new ValidationError(
         `Invalid replication synchronous.standbyUnavailableSeconds: ${sync.standbyUnavailableSeconds}. Must be a positive integer.`,

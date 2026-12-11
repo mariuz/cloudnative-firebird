@@ -1,0 +1,15 @@
+# expect: rebalance needs podFailureDomainKeys or nodeFailureDomainKeys
+apiVersion: firebird.cloudnative-firebird.io/v1
+kind: FirebirdCluster
+metadata:
+  name: rebalance-no-domain
+spec:
+  instances: 3
+  storage:
+    size: 1Gi
+  replication:
+    enabled: true
+    mode: sync
+    synchronous:
+      rebalance:
+        schedule: "0 3 * * *"
