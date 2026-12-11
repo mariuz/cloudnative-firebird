@@ -205,6 +205,8 @@ describe('planSynchronous: rebalancing standbys (synchronous.rebalance)', () => 
     const detaching = detach.kind === 'start' ? detach.status : inA;
     const detached = plan({ cluster, status: detaching, job: done('Complete'), jobOutcome: 'detached', failureDomains });
     expect(detached).toMatchObject({ kind: 'finished', status: { phase: 'Attached', standbys: ['db-2'] } });
+    // the finished move is dropped with the detach itself
+    expect(detached.status?.rebalance).toBeUndefined();
     // over: the rebalance is dropped, and nothing else moves
     const after = detached.kind === 'finished' ? detached.status : inA;
     const settled = plan({ cluster, status: after, failureDomains });
@@ -246,6 +248,7 @@ describe('planSynchronous: rebalancing standbys (synchronous.rebalance)', () => 
     const attaching = start.kind === 'start' ? start.status : inA;
     const failed = plan({ cluster, status: attaching, job: done('Failed'), jobOutcome: 'failed clean', failureDomains });
     expect(failed).toMatchObject({ kind: 'finished', status: { phase: 'Failed', standbys: ['db-1'] } });
+    expect(failed.status?.rebalance).toBeUndefined();
     const failedStatus = failed.kind === 'finished' ? failed.status : inA;
     const waiting = plan({ cluster, status: failedStatus, failureDomains });
     expect(waiting.kind).toBe('none');

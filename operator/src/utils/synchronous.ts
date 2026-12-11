@@ -201,6 +201,14 @@ const withoutRetry = (status: SynchronousStatus): SynchronousStatus => {
   return copy;
 };
 
+/** The status without its rebalance once the standby leaves it (the replaced one detached, or the replacement not attached) */
+const withoutRebalanceOf = (status: SynchronousStatus, standby: string): SynchronousStatus => {
+  if (status.rebalance?.replacing !== standby && status.rebalance?.by !== standby) return status;
+  const copy = { ...status };
+  delete copy.rebalance;
+  return copy;
+};
+
 const conditionTrue = (job: V1Job, type: string) =>
   (job.status?.conditions ?? []).some((c) => c.type === type && c.status === 'True');
 
@@ -381,7 +389,7 @@ export function planSynchronous(input: SyncPlanInput): SyncStep {
       return {
         kind: 'finished',
         status: {
-          ...status,
+          ...withoutRebalanceOf(status, status.standby),
           standbys: without(status.standby),
           phase: 'Failed',
           message: `${status.phase === 'Attaching' ? 'attaching' : 'detaching'} ${status.standby} failed (see the Job logs)` +
@@ -413,7 +421,7 @@ export function planSynchronous(input: SyncPlanInput): SyncStep {
       return {
         kind: 'finished',
         status: {
-          ...status,
+          ...withoutRebalanceOf(status, status.standby),
           standbys: rest,
           phase: rest.length > 0 ? 'Attached' : 'Detached',
           message: (unreachable
