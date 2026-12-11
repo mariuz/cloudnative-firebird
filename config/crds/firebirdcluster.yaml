@@ -533,7 +533,26 @@ spec:
                       x-kubernetes-validations:
                         - rule: "!(has(self.podFailureDomainKeys) && has(self.nodeFailureDomainKeys))"
                           message: set at most one of podFailureDomainKeys and nodeFailureDomainKeys
+                        - rule: "!has(self.rebalance) || has(self.podFailureDomainKeys) || has(self.nodeFailureDomainKeys)"
+                          message: rebalance needs podFailureDomainKeys or nodeFailureDomainKeys
                       properties:
+                        rebalance:
+                          description: >-
+                            Windows in which a synchronous standby in the primary's failure domain (or
+                            in none) is replaced by a ready replica in another one: the replica is
+                            attached first, then the standby detached (writes pause twice)
+                          type: object
+                          required: [schedule]
+                          properties:
+                            schedule:
+                              description: Cron schedule (UTC) of the windows' starts, e.g. "0 3 * * *"
+                              type: string
+                              minLength: 9
+                            windowMinutes:
+                              description: How long each window lasts (default 60); a move starts only within it
+                              type: integer
+                              minimum: 1
+                              maximum: 1440
                         podFailureDomainKeys:
                           description: >-
                             Labels of the instance pods whose values make a failure domain: a standby
@@ -2005,6 +2024,16 @@ spec:
                       type: string
                     retryAfter:
                       type: string
+                    rebalance:
+                      description: A rebalance under way (synchronous.rebalance)
+                      type: object
+                      properties:
+                        replacing:
+                          type: string
+                        by:
+                          type: string
+                        time:
+                          type: string
                 replicationStatus:
                   description: Detailed replication status details
                   type: object

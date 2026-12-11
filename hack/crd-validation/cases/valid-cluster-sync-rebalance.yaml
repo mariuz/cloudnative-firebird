@@ -1,0 +1,17 @@
+# expect: valid
+apiVersion: firebird.cloudnative-firebird.io/v1
+kind: FirebirdCluster
+metadata:
+  name: zones-rebalance
+spec:
+  instances: 3
+  storage:
+    size: 1Gi
+  replication:
+    enabled: true
+    mode: sync
+    synchronous:
+      nodeFailureDomainKeys: [topology.kubernetes.io/zone]
+      rebalance:
+        schedule: "0 3 * * *"
+        windowMinutes: 30

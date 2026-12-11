@@ -5,6 +5,7 @@ import { clusterLabels, databaseName, FIREBIRD_DATA_DIR, superuserClientEnv, job
 import { OPERATOR_CONFIG_DIR, SEGMENT_PORT, instanceHost } from './replication';
 import { AGENT_PATH } from './agent';
 import { REPLICATION_LAG_ANNOTATION, isPodReady } from './routing';
+import { latestCronTime } from './cron';
 
 /**
  * Synchronous replication (replication.mode sync).
@@ -305,6 +306,41 @@ function standbyCandidates(input: SyncPlanInput, exclude: string[]): string[] {
     .sort((a, b) => Number(a.slice(name.length + 1)) - Number(b.slice(name.length + 1)));
 }
 
+export const DEFAULT_REBALANCE_WINDOW_MINUTES = 60;
+
+/**
+ * The start of the synchronous.rebalance window now is in, if it is in one (a window opens at
+ * each time of the schedule and lasts windowMinutes); undefined without failure domain keys
+ */
+export function rebalanceWindowStart(cluster: FirebirdCluster, now: number): Date | undefined {
+  const rebalance = cluster.spec.replication?.synchronous?.rebalance;
+  if (!rebalance || !failureDomainKeys(cluster)) return undefined;
+  const minutes = rebalance.windowMinutes ?? DEFAULT_REBALANCE_WINDOW_MINUTES;
+  try {
+    return latestCronTime(rebalance.schedule, new Date(now - minutes * 60_000), new Date(now));
+  } catch {
+    return undefined; // refused by validation
+  }
+}
+
+/**
+ * The attached standby to move out of the primary's failure domain, and the replica to take its
+ * place: a standby in the primary's failure domain or in none (the highest ordinal first), replaced
+ * by the replica chooseStandby picks, when that one is known to be in another failure domain
+ */
+export function rebalanceMove(input: SyncPlanInput, attached: string[]): { replacing: string; by: string } | undefined {
+  const domains = input.failureDomains;
+  const own = domains?.[input.primaryPod];
+  if (!domains || own === undefined) return undefined;
+  const misplaced = attached
+    .filter((pod) => domains[pod] === undefined || domains[pod] === own)
+    .sort((a, b) => ordinalOf(input.cluster, b) - ordinalOf(input.cluster, a));
+  if (misplaced.length === 0) return undefined;
+  const by = chooseStandby(input, attached);
+  if (!by || domains[by] === undefined || domains[by] === own) return undefined;
+  return { replacing: misplaced[0], by };
+}
+
 /** Decides the next synchronous replication step */
 export function planSynchronous(input: SyncPlanInput): SyncStep {
   const { cluster, primaryPod, pods, status, job, now } = input;
@@ -412,26 +448,58 @@ export function planSynchronous(input: SyncPlanInput): SyncStep {
     const kept: SynchronousStatus = { ...current, standbys: attached };
     delete kept.unavailableSince;
     delete kept.unavailable;
+    // a rebalance lasts while both its standbys are attached (the replacement's attach failed, or
+    // the replaced standby is detached: it is over)
+    const rebalance = current.rebalance && attached.includes(current.rebalance.replacing) &&
+      attached.includes(current.rebalance.by) ? current.rebalance : undefined;
+    if (!rebalance) delete kept.rebalance;
     if (Object.keys(unavailable).length > 0) kept.unavailable = unavailable;
     if (!primaryReady) return { kind: 'none', status: kept }; // a primary restart keeps its standbys; failover handles a lost one
     const retrying = Boolean(current.retryAfter && now < Date.parse(current.retryAfter));
     // more standbys than synchronous.number: the highest ordinal goes first
+    // (a rebalance's replaced standby instead)
     const excess = synchronousMode(cluster) && attached.length > synchronousNumber(cluster)
-      ? [...attached].sort((a, b) => ordinalOf(cluster, b) - ordinalOf(cluster, a))[0]
+      ? rebalance?.replacing ?? [...attached].sort((a, b) => ordinalOf(cluster, b) - ordinalOf(cluster, a))[0]
       : undefined;
+    const excessReason = rebalance && excess === rebalance.replacing
+      ? `replaced by ${rebalance.by} in failure domain ${input.failureDomains?.[rebalance.by] ?? 'unknown'} (synchronous.rebalance)`
+      : `more synchronous standbys than synchronous.number (${synchronousNumber(cluster)})`;
     for (const standby of excess ? [excess, ...attached.filter((s) => s !== excess)] : attached) {
       const reason = standby === excess && !detachReason(input, standby, unavailable[standby])
-        ? `more synchronous standbys than synchronous.number (${synchronousNumber(cluster)})`
+        ? excessReason
         : detachReason(input, standby, unavailable[standby]);
       if (!reason || retrying) continue;
       const next: SynchronousStatus = { ...withoutRetry(kept), standby, phase: 'Detaching', message: `detaching ${standby}: ${reason}`, time: at };
       return { kind: 'start', action: 'detach', standby, status: next };
     }
-    if (retrying || !synchronousMode(cluster) || input.unsupported || input.attachBlocked || attached.length >= synchronousNumber(cluster) || input.busy || input.fenced.includes(primaryPod)) {
+    if (retrying || !synchronousMode(cluster) || input.unsupported || input.attachBlocked || input.busy || input.fenced.includes(primaryPod)) {
       return { kind: 'none', status: kept };
     }
-    // one more standby
     if (current.phase === 'Failed' && now - Date.parse(current.time) < SYNC_RETRY_SECONDS * 1000) return { kind: 'none', status: kept };
+    if (attached.length >= synchronousNumber(cluster)) {
+      // in a rebalance window: a standby in the primary's failure domain is replaced, the
+      // replacement attached first (not while a rolling update restarts the replicas)
+      const move = !rebalance && !input.rollingTarget && rebalanceWindowStart(cluster, now) ? rebalanceMove(input, attached) : undefined;
+      if (!move) return { kind: 'none', status: kept };
+      const domains = input.failureDomains!;
+      const replaced = domains[move.replacing] === undefined
+        ? `${move.replacing} has no failure domain`
+        : `${move.replacing} shares the primary's failure domain ${domains[primaryPod]}`;
+      return {
+        kind: 'start',
+        action: 'attach',
+        standby: move.by,
+        status: {
+          ...withoutRetry(kept),
+          standby: move.by,
+          phase: 'Attaching',
+          message: `attaching ${move.by} (failure domain ${domains[move.by]}) to replace ${move.replacing} as a synchronous standby: ${replaced} (synchronous.rebalance)`,
+          time: at,
+          rebalance: { replacing: move.replacing, by: move.by, time: at },
+        },
+      };
+    }
+    // one more standby
     const standby = chooseStandby(input, attached);
     if (!standby) return { kind: 'none', status: kept };
     return {

@@ -9,6 +9,8 @@ import {
   failureDomain,
   failureDomainKeys,
   planSynchronous,
+  rebalanceMove,
+  rebalanceWindowStart,
   SyncPlanInput,
   synchronousMembers,
   synchronousNumber,
@@ -155,6 +157,109 @@ describe('planSynchronous: failure domains (podFailureDomainKeys, nodeFailureDom
     expect(failureDomainKeys(makeCluster({ synchronous: { nodeFailureDomainKeys: ['topology.kubernetes.io/zone'] } }))).toEqual({ keys: ['topology.kubernetes.io/zone'], node: true });
     expect(failureDomainKeys(makeCluster({ synchronous: { podFailureDomainKeys: ['zone'] } }))).toEqual({ keys: ['zone'], node: false });
     expect(failureDomainKeys(makeCluster())).toBeUndefined();
+  });
+});
+
+describe('planSynchronous: rebalancing standbys (synchronous.rebalance)', () => {
+  const zones = (primary: string | undefined, ...replicas: Array<string | undefined>) =>
+    Object.fromEntries([['db-0', primary], ...replicas.map((z, i) => [`db-${i + 1}`, z])]);
+  // the window opens at 10:00 (now) for an hour
+  const rebalancing = (rebalance: object = { schedule: '0 10 * * *' }) =>
+    makeCluster({ synchronous: { nodeFailureDomainKeys: ['topology.kubernetes.io/zone'], rebalance } });
+  // db-1 attached in the primary's zone a, db-2 in zone b ready to take over
+  const inA: SynchronousStatus = { standby: 'db-1', primary: 'db-0', standbys: ['db-1'], phase: 'Attached', time: ago(600) };
+
+  it('opens a window at each time of the schedule for windowMinutes', () => {
+    expect(rebalanceWindowStart(rebalancing(), now)?.toISOString()).toBe('2026-10-03T10:00:00.000Z');
+    expect(rebalanceWindowStart(rebalancing(), now + 59 * 60_000)?.toISOString()).toBe('2026-10-03T10:00:00.000Z');
+    expect(rebalanceWindowStart(rebalancing(), now + 61 * 60_000)).toBeUndefined();
+    expect(rebalanceWindowStart(rebalancing({ schedule: '0 10 * * *', windowMinutes: 5 }), now + 6 * 60_000)).toBeUndefined();
+    expect(rebalanceWindowStart(rebalancing({ schedule: '0 3 * * *' }), now)).toBeUndefined();
+    // without failure domain keys, never
+    expect(rebalanceWindowStart(makeCluster({ synchronous: { rebalance: { schedule: '* * * * *' } } }), now)).toBeUndefined();
+  });
+
+  it("replaces a standby in the primary's failure domain: the replacement attached first, then it detached", () => {
+    const cluster = rebalancing();
+    const failureDomains = zones('a', 'a', 'b');
+    const start = plan({ cluster, status: inA, failureDomains });
+    expect(start).toMatchObject({
+      kind: 'start',
+      action: 'attach',
+      standby: 'db-2',
+      status: { phase: 'Attaching', standbys: ['db-1'], rebalance: { replacing: 'db-1', by: 'db-2', time: ago(0) } },
+    });
+    expect(start.kind === 'start' && start.status.message).toBe(
+      "attaching db-2 (failure domain b) to replace db-1 as a synchronous standby: db-1 shares the primary's failure domain a (synchronous.rebalance)",
+    );
+    const attaching = start.kind === 'start' ? start.status : inA;
+    // attached: both standbys, then the replaced one detached (not the highest ordinal)
+    const attachedBoth = plan({ cluster, status: attaching, job: done('Complete'), jobOutcome: 'attached', failureDomains });
+    expect(attachedBoth).toMatchObject({ kind: 'finished', status: { phase: 'Attached', standbys: ['db-1', 'db-2'] } });
+    const both = attachedBoth.kind === 'finished' ? attachedBoth.status : inA;
+    const detach = plan({ cluster, status: both, failureDomains });
+    expect(detach).toMatchObject({ kind: 'start', action: 'detach', standby: 'db-1', status: { phase: 'Detaching', standbys: ['db-1', 'db-2'] } });
+    expect(detach.kind === 'start' && detach.status.message).toBe('detaching db-1: replaced by db-2 in failure domain b (synchronous.rebalance)');
+    // the window closing does not stop a move under way
+    expect(plan({ cluster, status: both, failureDomains, now: now + 3 * 3600_000 })).toMatchObject({ kind: 'start', action: 'detach', standby: 'db-1' });
+    const detaching = detach.kind === 'start' ? detach.status : inA;
+    const detached = plan({ cluster, status: detaching, job: done('Complete'), jobOutcome: 'detached', failureDomains });
+    expect(detached).toMatchObject({ kind: 'finished', status: { phase: 'Attached', standbys: ['db-2'] } });
+    // over: the rebalance is dropped, and nothing else moves
+    const after = detached.kind === 'finished' ? detached.status : inA;
+    const settled = plan({ cluster, status: after, failureDomains });
+    expect(settled).toMatchObject({ kind: 'none', status: { standbys: ['db-2'] } });
+    expect(settled.status?.rebalance).toBeUndefined();
+  });
+
+  it('moves nothing outside a window, without a replica elsewhere, or with a standby already elsewhere', () => {
+    const failureDomains = zones('a', 'a', 'b');
+    expect(plan({ cluster: rebalancing({ schedule: '0 3 * * *' }), status: inA, failureDomains })).toEqual({ kind: 'none', status: inA });
+    expect(plan({ cluster: rebalancing(), status: inA, failureDomains: zones('a', 'a', 'a') })).toEqual({ kind: 'none', status: inA });
+    expect(plan({ cluster: rebalancing(), status: inA, pods: [pod('db-0'), pod('db-1'), pod('db-2', false)], failureDomains })).toEqual({ kind: 'none', status: inA });
+    expect(plan({ cluster: rebalancing(), status: inA, failureDomains: zones('a', 'b', 'c') })).toEqual({ kind: 'none', status: inA });
+    // a primary without a failure domain, or a replacement without one
+    expect(plan({ cluster: rebalancing(), status: inA, failureDomains: zones(undefined, 'a', 'b') })).toEqual({ kind: 'none', status: inA });
+    expect(plan({ cluster: rebalancing(), status: inA, failureDomains: zones('a', 'a', undefined) })).toEqual({ kind: 'none', status: inA });
+    // not during a rolling update, a switchover, or right after a failed attach
+    expect(plan({ cluster: rebalancing(), status: inA, failureDomains, rollingTarget: 'db-2' })).toMatchObject({ kind: 'none' });
+    expect(plan({ cluster: rebalancing(), status: inA, failureDomains, busy: 'a switchover is in progress' })).toMatchObject({ kind: 'start', action: 'detach', standby: 'db-1' });
+    const failed: SynchronousStatus = { ...inA, phase: 'Failed', time: ago(10) };
+    expect(plan({ cluster: rebalancing(), status: failed, failureDomains })).toEqual({ kind: 'none', status: failed });
+  });
+
+  it('replaces a standby without a failure domain, the highest ordinal first', () => {
+    const cluster = makeCluster({ synchronous: { number: 2, podFailureDomainKeys: ['zone'], rebalance: { schedule: '0 10 * * *' } } }, 4);
+    const pods = [pod('db-0'), pod('db-1'), pod('db-2'), pod('db-3')];
+    const two: SynchronousStatus = { standby: 'db-2', primary: 'db-0', standbys: ['db-1', 'db-2'], phase: 'Attached', time: ago(600) };
+    const input = { cluster, pods, status: two, failureDomains: zones('a', 'a', undefined, 'b'), fenced: [], reseeding: [], primaryPod: 'db-0', now };
+    expect(rebalanceMove(input, ['db-1', 'db-2'])).toEqual({ replacing: 'db-2', by: 'db-3' });
+    const step = plan({ ...input });
+    expect(step).toMatchObject({ kind: 'start', action: 'attach', standby: 'db-3', status: { rebalance: { replacing: 'db-2', by: 'db-3' } } });
+    expect(step.kind === 'start' && step.status.message).toContain('db-2 has no failure domain');
+  });
+
+  it('drops a rebalance whose replacement failed to attach, and tries again a minute later', () => {
+    const cluster = rebalancing();
+    const failureDomains = zones('a', 'a', 'b');
+    const start = plan({ cluster, status: inA, failureDomains });
+    const attaching = start.kind === 'start' ? start.status : inA;
+    const failed = plan({ cluster, status: attaching, job: done('Failed'), jobOutcome: 'failed clean', failureDomains });
+    expect(failed).toMatchObject({ kind: 'finished', status: { phase: 'Failed', standbys: ['db-1'] } });
+    const failedStatus = failed.kind === 'finished' ? failed.status : inA;
+    const waiting = plan({ cluster, status: failedStatus, failureDomains });
+    expect(waiting.kind).toBe('none');
+    expect(waiting.status?.rebalance).toBeUndefined();
+    expect(plan({ cluster, status: failedStatus, failureDomains, now: now + 61_000 })).toMatchObject({ kind: 'start', action: 'attach', standby: 'db-2' });
+  });
+
+  it('validates the rebalance settings', () => {
+    const spec = (synchronous: object) => ({ ...makeCluster({ synchronous }) });
+    expect(() => validateClusterSpec(spec({ nodeFailureDomainKeys: ['zone'], rebalance: { schedule: '0 3 * * *', windowMinutes: 30 } }))).not.toThrow();
+    expect(() => validateClusterSpec(spec({ rebalance: { schedule: '0 3 * * *' } }))).toThrow('needs podFailureDomainKeys or nodeFailureDomainKeys');
+    expect(() => validateClusterSpec(spec({ podFailureDomainKeys: ['zone'], rebalance: {} }))).toThrow('rebalance.schedule is required');
+    expect(() => validateClusterSpec(spec({ podFailureDomainKeys: ['zone'], rebalance: { schedule: '0 25 * * *' } }))).toThrow('Invalid replication synchronous.rebalance.schedule');
+    expect(() => validateClusterSpec(spec({ podFailureDomainKeys: ['zone'], rebalance: { schedule: '0 3 * * *', windowMinutes: 0 } }))).toThrow('windowMinutes');
   });
 });
 

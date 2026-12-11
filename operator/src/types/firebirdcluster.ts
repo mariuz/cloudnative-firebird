@@ -998,6 +998,23 @@ export interface SynchronousReplicationConfiguration {
    * an outage of the primary's zone can then not stop the primary and its standby at once
    */
   nodeFailureDomainKeys?: string[];
+  /**
+   * Moving attached standbys out of the primary's failure domain (since v0.199.0; needs
+   * podFailureDomainKeys or nodeFailureDomainKeys): standbys are chosen outside it when they are
+   * attached, and not moved later. In the windows of this schedule, a standby in the primary's
+   * failure domain (or in none) is replaced by a ready replica in another one: the replica is
+   * attached first, then the standby detached, so commits stay synchronous throughout, and writes
+   * pause twice (once per change of sync_replica).
+   */
+  rebalance?: SynchronousRebalanceConfiguration;
+}
+
+/** When synchronous standbys are moved out of the primary's failure domain */
+export interface SynchronousRebalanceConfiguration {
+  /** Cron schedule (UTC) of the windows' starts, e.g. "0 3 * * *" */
+  schedule: string;
+  /** How long each window lasts (default 60): a move starts only within it, and one started completes */
+  windowMinutes?: number;
 }
 
 /** State of synchronous replication (mode sync) */
@@ -1019,6 +1036,8 @@ export interface SynchronousStatus {
   unavailableSince?: string;
   /** A detach failed: not retried before this time */
   retryAfter?: string;
+  /** A rebalance under way (synchronous.rebalance): the standby replaced, and the replica replacing it */
+  rebalance?: { replacing: string; by: string; time: string };
 }
 
 /** Automatic failover settings */

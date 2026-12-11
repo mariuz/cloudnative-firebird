@@ -94,8 +94,8 @@ Planned 2026-11-19, after the Rust agent (docs/rust-agent-roadmap.md) was done, 
   `detachForUpdates` lets rolling updates detach it first (asynchronous commits meanwhile), while
   other restarts (crash, drain) still block writes until it is back.
   Standbys are chosen outside the primary's failure domain since v0.198.0 (`nodeFailureDomainKeys`,
-  `podFailureDomainKeys`); an attached standby is not moved to another zone later (a handover
-  would pause writes twice), which a periodic rebalance with a window could do.
+  `podFailureDomainKeys`), and moved out of the primary's zone in `synchronous.rebalance` windows
+  since v0.200.0 (attach first, then detach: writes pause twice).
 - [ ] **Firebird internal formats**: seeding writes the replica control file
   (`ControlFile::DataV1` in `src/remote/server/ReplServer.cpp`) and switchover writes the
   `HDR_repl_seq` header clump (`src/jrd/ods.h`). Verified for Firebird 4.0.7 (ODS 13.0), 5.0.4
