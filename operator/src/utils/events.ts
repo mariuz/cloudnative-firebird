@@ -91,6 +91,7 @@ export const EventReason = {
   RollingUpdateCompleted: 'RollingUpdateCompleted',
   ReplicaLagging: 'ReplicaLagging',
   JournalBehindReplicas: 'JournalBehindReplicas',
+  ReplicaDiverged: 'ReplicaDiverged',
   PromotionHeaderRetried: 'PromotionHeaderRetried',
   VolumeResizing: 'VolumeResizing',
   VolumeResizeFailed: 'VolumeResizeFailed',

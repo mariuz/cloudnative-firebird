@@ -171,6 +171,7 @@ server reads them from files on the instance's volume, and so does the front.
 | `ARCHIVED` | the archived segments' headers and ages |
 | `ISOLATION` | the fence's marker |
 | `PRIMARYSEEN`, `FOLLOW`, `SYNCTO`, `LINEAGE`, `POINTS <segment>` | the small files the puller, the archive follower, the operator and the sampler keep |
+| `TIMELINE`, `DIVERGED` | the timeline history (`<id> <branch>` lines, then `.`; the primary starts one at segment 0), and what the puller found when the primary's segments are of another timeline than its own (`OK none` or `OK <segment> <ours> <theirs>`; v0.201.0, `timeline.rs`) |
 | `UPLOADED <segment>`, `RETAIN <segment>\|none` | written: the numbers the Perl server's pruning reads |
 | `VERSION` | the server's version string, over the service attachment |
 

@@ -21,6 +21,10 @@
 //!   HEADER, ISOLATION, POSITION, PRIMARYSEEN, FOLLOW, SYNCTO, POINTS <segment>, LINEAGE,
 //!   ARCHIVED, UPLOADED <segment>, RETAIN <segment>|none
 //!                           -> from the files on the instance's volume (status.rs).
+//!   TIMELINE, DIVERGED      -> the timeline history ("<id> <branch>" lines, then "."; the primary
+//!                              starts one) and "OK none" or "OK <segment> <ours> <theirs>" while
+//!                              the puller refuses a primary whose journal diverged from this
+//!                              replica's (timeline.rs).
 //!   FILE <name>, STORE <name> <size>, REMOVE <name>, FILES, EXISTS <name>
 //!                           -> the backup files in the data directory (backups.rs).
 //!   SEED, TXNS <upto> <ids>, PLAN <upto> <next> <ids>
@@ -532,6 +536,8 @@ fn from_files(files: &Files, command: &str, argument: Option<&str>) -> Option<St
         "FOLLOW" => files.follow(),
         "SYNCTO" => files.sync_to(),
         "LINEAGE" => files.lineage(),
+        "TIMELINE" => files.timeline(now()),
+        "DIVERGED" => files.diverged(),
         "ARCHIVED" => files.archived(now()),
         "POINTS" => files.points(number?),
         "UPLOADED" => files.record("uploaded-floor", Some(number?)),

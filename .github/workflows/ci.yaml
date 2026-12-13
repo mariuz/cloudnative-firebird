@@ -117,7 +117,7 @@ jobs:
             npx vitest run tests/agent-conformance.test.ts tests/puller-conformance.test.ts tests/segment-server-front.test.ts tests/isolation-check.test.ts tests/segment-tls.test.ts tests/init-helpers-conformance.test.ts tests/lease-holder-conformance.test.ts tests/metrics-exporter-conformance.test.ts tests/jobs-conformance.test.ts tests/switchover.test.ts tests/sync-scripts.test.ts tests/replication-scripts.test.ts 2>&1 | tee /tmp/conformance.txt
           # none skipped: every test of these files runs the static binary, or the protocol and
           # files it shares with the operator (colour codes stripped: the runner's output has them)
-          sed 's/\x1b\[[0-9;]*m//g' /tmp/conformance.txt | grep -Eq 'Tests +152 passed \(152\)'
+          sed 's/\x1b\[[0-9;]*m//g' /tmp/conformance.txt | grep -Eq 'Tests +155 passed \(155\)'
 
       # the declarative databases beside the cluster database (docs/multi-database-replication.md):
       # "DB <file>" requests to a segment server with three archives, and one puller following all
@@ -1697,6 +1697,53 @@ jobs:
             echo "old primary accepted a write"; exit 1
           fi
           echo "failed over from $old to $new"
+
+      - name: Verify re-seeding a replica whose segments diverged from the primary's timeline
+        if: matrix.track.id == 'core'
+        run: |
+          DB=/var/lib/firebird/data/mydb.fdb
+          count() { kubectl exec "$1" -c firebird -- bash -c "echo 'select count(*) from app;' | isql -q localhost:$DB" | awk '$1 ~ /^[0-9]+$/ { print $1 }'; }
+          history() { kubectl exec "$1" -c segment-server -- sh -c 'cat "$REPLICATION_DIR/timeline"'; }
+          primary=$(kubectl get lease repl-lease -o jsonpath={.spec.holderIdentity})
+          # the failover's in-place promotion started a timeline after the root the first primary
+          # started: "<root> 0", then "<promoted pod>-<time> <branch>"
+          history "$primary" | tee /tmp/timeline.txt
+          [ "$(wc -l < /tmp/timeline.txt)" -ge 2 ]
+          head -n 1 /tmp/timeline.txt | grep -Eq ' 0$'
+          tail -n 1 /tmp/timeline.txt | grep -Eq "^$primary-[0-9]+ [0-9]+$"
+          kubectl logs "$primary" -c segment-server | grep -E 'promoted in place: .*on timeline '"$primary"'-[0-9]+ \(branched after [0-9]+\)'
+          replica=""
+          for pod in repl-0 repl-1 repl-2; do [ "$pod" = "$primary" ] || { replica=$pod; break; }; done
+          # the replicas took the primary's history as theirs
+          timeout 120 bash -c "until [ \"\$(kubectl exec $replica -c segment-server -- sh -c 'cat \"\$REPLICATION_DIR/timeline\"')\" = \"\$(cat /tmp/timeline.txt)\" ]; do sleep 3; done"
+          rows=$(count "$primary")
+          old_uid=$(kubectl get pod "$replica" -o jsonpath={.metadata.uid})
+          # the replica's segments are of another lineage, as a lost primary's applied before a
+          # failover are: its puller stops, and the operator re-seeds it (within a resync interval)
+          kubectl exec "$replica" -c segment-server -- sh -c 'echo "lost-1 0" > "$REPLICATION_DIR/timeline"'
+          timeout 120 bash -c "until kubectl logs $replica -c segment-puller | grep -q 'diverged from the primary'; do sleep 3; done"
+          kubectl logs "$replica" -c segment-puller | grep 'diverged from the primary' | head -n 1
+          timeout 180 bash -c "until [ -n \"\$(kubectl get pod $replica -o jsonpath={.metadata.uid} 2>/dev/null)\" ] && [ \"\$(kubectl get pod $replica -o jsonpath={.metadata.uid} 2>/dev/null)\" != '$old_uid' ]; do sleep 3; done"
+          kubectl get events --field-selector involvedObject.name=repl,reason=ReplicaDiverged -o jsonpath='{range .items[*]}{.message}{"\n"}{end}' \
+            | tee /dev/stderr | grep -q "$replica holds changes the primary $primary does not have (its segment [0-9]* is of timeline lost-1"
+          kubectl wait pod/"$replica" --for=condition=Ready --timeout=300s
+          kubectl logs "$replica" -c replication-init | grep -q 're-seed requested'
+          timeout 120 bash -c "while kubectl get firebirdcluster repl -o jsonpath={.status.reseedingInstances} | grep -q $replica; do sleep 5; done"
+          # re-seeded: on the primary's timeline again, and following it
+          timeout 120 bash -c "until [ \"\$(kubectl exec $replica -c segment-server -- sh -c 'cat \"\$REPLICATION_DIR/timeline\"' 2>/dev/null)\" = \"\$(cat /tmp/timeline.txt)\" ]; do sleep 3; done"
+          kubectl exec "$replica" -c segment-server -- sh -c '[ ! -e "$REPLICATION_DIR/diverged" ]'
+          kubectl exec "$primary" -c firebird -- bash -c "echo 'insert into app values (299, '\''after diverging'\''); commit;' | isql -q localhost:$DB"
+          for n in $(seq 1 36); do [ "$(count "$replica")" = "$((rows + 1))" ] && break; sleep 5; done
+          [ "$(count "$replica")" = "$((rows + 1))" ]
+          OP=$(kubectl get lease cloudnative-firebird-operator -n cloudnative-firebird-system -o jsonpath={.spec.holderIdentity})
+          metrics() { kubectl get --raw "/api/v1/namespaces/cloudnative-firebird-system/pods/$OP:8080/proxy/metrics"; }
+          metrics | grep -E '^firebird_replication_diverged_reseeds_total\{namespace="default",cluster="repl",pod="'"$replica"'"\} [1-9]'
+          for n in $(seq 1 24); do
+            metrics | grep -q '^firebird_replication_diverged{namespace="default",cluster="repl",pod="'"$replica"'"} 0$' && break
+            sleep 5
+          done
+          metrics | grep '^firebird_replication_diverged{namespace="default",cluster="repl",pod="'"$replica"'"} 0$'
+          echo "diverged replica $replica re-seeded onto the timeline of $primary"
 
       - name: Verify failover of a cut-off primary
         if: matrix.track.id == 'core'

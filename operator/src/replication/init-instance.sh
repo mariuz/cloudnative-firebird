@@ -105,6 +105,9 @@ if [ -n "$promote_token" ] && { [ -f "$DATABASE_PATH" ] || [ -f "$sw" ]; }; then
     # a synchronous standby has every change up to the last segment archived on the old primary
     seen=$(cat "$REPLICATION_DIR/sync-seen" 2>/dev/null || true)
     if [ -f "$REPLICATION_DIR/sync-standby" ] && [ -n "$seen" ] && [ "$seen" -gt "$seq" ]; then seq=$seen; fi
+    # its timeline (fb-agent timeline.rs) branches after the last segment it has, whatever the
+    # archive holds: a replica that applied the lost primary's later segments diverged from it
+    echo "$POD_NAME-$(date +%s) $seq" > "$REPLICATION_DIR/.promote-timeline"
     # and after every segment the journal archive may hold (the directive's third field): Firebird 4
     # and 5 segment names carry no GUID, so a lower sequence would reuse names of the old primary's
     # uploaded segments
@@ -135,6 +138,11 @@ if [ -n "$promote_token" ] && { [ -f "$DATABASE_PATH" ] || [ -f "$sw" ]; }; then
   wipe_replication_state
   write_seed "$sw"
   echo "$seq" > "$REPLICATION_DIR/journal-floor"
+  if [ -f "$REPLICATION_DIR/.promote-timeline" ]; then
+    # shellcheck disable=SC2046 # "<id> <branch>": two arguments
+    "$FB_AGENT" timeline-promoted "$REPLICATION_DIR" $(cat "$REPLICATION_DIR/.promote-timeline")
+    own firebird:firebird "$REPLICATION_DIR/timeline"
+  fi
   own -R firebird:firebird "$DATA_DIR"
   mv "$sw" "$DATABASE_PATH"
   if [ -f "$REPLICATION_DIR/.promote-lineage" ]; then
@@ -143,7 +151,7 @@ if [ -n "$promote_token" ] && { [ -f "$DATABASE_PATH" ] || [ -f "$sw" ]; }; then
     own firebird:firebird "$REPLICATION_DIR/lineage"
   fi
   echo "$promote_token" > "$REPLICATION_DIR/.promoted"
-  rm -f "$REPLICATION_DIR/.promote-seq" "$REPLICATION_DIR/.promote-lineage"
+  rm -f "$REPLICATION_DIR/.promote-seq" "$REPLICATION_DIR/.promote-lineage" "$REPLICATION_DIR/.promote-timeline"
   echo "promoted to primary"
 fi
 demote_token=$(pending "${DEMOTE_FILE:-/dev/null}" "$REPLICATION_DIR/.demoted")
@@ -415,6 +423,9 @@ esac
 # the control file is named after the database GUID (the primary's, inherited by every copy)
 guid=$(gstat -h "$work" | sed -n 's/^[[:space:]]*Database GUID:[[:space:]]*\({[0-9A-F-]*}\).*/\1/p')
 mv "$SOURCE_DIR/.control.tmp" "$SOURCE_DIR/$guid"
+# a new seed is on the primary's timeline: the history of the database it replaces (and its
+# divergence) goes, and the puller takes the primary's (fb-agent timeline.rs)
+rm -f "$REPLICATION_DIR/timeline" "$REPLICATION_DIR/diverged"
 own -R firebird:firebird "$DATA_DIR"
 rm -f "$work.ctl" "$work.kind"
 mv "$work" "$DATABASE_PATH"

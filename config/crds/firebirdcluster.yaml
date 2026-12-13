@@ -2078,6 +2078,20 @@ spec:
                           aheadOfPrimary:
                             description: The replica applied a later segment than the primary last archived; it no longer follows the primary and is re-seeded
                             type: boolean
+                          diverged:
+                            description: "The replica holds segments of another timeline than the primary's segments with those numbers (a lost primary's), so its puller stopped, and it is re-seeded (ReplicaDiverged)"
+                            type: object
+                            required: [segment, timeline, primaryTimeline]
+                            properties:
+                              segment:
+                                description: The last segment the replica holds
+                                type: integer
+                              timeline:
+                                description: The timeline that segment is on at the replica
+                                type: string
+                              primaryTimeline:
+                                description: The timeline the primary's segment with that number is on
+                                type: string
                           error:
                             type: string
                           databases:
@@ -2097,6 +2111,20 @@ spec:
                                   type: integer
                                 lagSeconds:
                                   type: integer
+                                diverged:
+                                  description: Its segments diverged from the primary's (as diverged of the replica)
+                                  type: object
+                                  required: [segment, timeline, primaryTimeline]
+                                  properties:
+                                    segment:
+                                      description: The last segment the replica holds
+                                      type: integer
+                                    timeline:
+                                      description: The timeline that segment is on at the replica
+                                      type: string
+                                    primaryTimeline:
+                                      description: The timeline the primary's segment with that number is on
+                                      type: string
                                 error:
                                   type: string
                     segmentRetention:

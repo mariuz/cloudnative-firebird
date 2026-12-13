@@ -1,7 +1,7 @@
 import { createHmac, randomBytes } from 'crypto';
 import { Socket } from 'net';
 import { connect as tlsConnect } from 'tls';
-import { ReplicaLagStatus, SegmentRetentionStatus } from '../types';
+import { ReplicaLagStatus, SegmentRetentionStatus, TimelineDivergence } from '../types';
 
 /**
  * Replication lag, measured by the operator from the segment servers:
@@ -106,6 +106,16 @@ export function parseArchived(lines: string[]): ArchivedSegment[] {
     .filter(([seq, age]) => Number.isInteger(seq) && Number.isFinite(age))
     .map(([sequence, ageSeconds]) => ({ sequence, ageSeconds: Math.max(0, ageSeconds) }))
     .sort((a, b) => a.sequence - b.sequence);
+}
+
+/**
+ * Parses a DIVERGED reply ("OK none", or "OK <segment> <timeline> <primary timeline>" while the
+ * replica's puller refuses a primary whose segments are of another timeline); undefined for
+ * "OK none" and for a refusal (an agent without the request)
+ */
+export function parseDiverged(lines: string[]): TimelineDivergence | undefined {
+  const m = /^OK (\d+) (\S+) (\S+)$/.exec(lines[0]?.trim() ?? '');
+  return m ? { segment: Number(m[1]), timeline: m[2], primaryTimeline: m[3] } : undefined;
 }
 
 export interface ReplicaPosition {

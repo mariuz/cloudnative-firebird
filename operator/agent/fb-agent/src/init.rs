@@ -220,6 +220,18 @@ pub fn set_sequence(database: &str, sequence: &str) -> io::Result<()> {
     set_header_sequence(Path::new(database), sequence).map_err(other)
 }
 
+/// The offline promotion's timeline (timeline.rs): `id` branches after segment `branch` in the
+/// history of the replication directory `directory`.
+pub fn timeline_promoted(directory: &str, id: &str, branch: &str) -> io::Result<()> {
+    let branch = number(branch, "branch")?;
+    if !crate::timeline::timeline_id(id) {
+        return Err(other(format!("invalid timeline id {id:?}")));
+    }
+    crate::timeline::promoted(Path::new(directory), id, branch)?;
+    println!("timeline {id}, branched after segment {branch}");
+    Ok(())
+}
+
 /// Across a failover in the source (a replica cluster): the control file continues after the
 /// archive's segment U with no active transaction, keeping db_sequence.
 pub fn reposition(sequence: &str, path: &str) -> io::Result<()> {

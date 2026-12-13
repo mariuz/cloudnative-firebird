@@ -166,11 +166,12 @@ changes in v0.195.0 and added the first six below:
   the multi-architecture index and each platform's manifest, build provenance for the image (in
   the registry) and for the Release's manifest and chart; `cosign verify` and
   `gh attestation verify` documented.
-- [ ] **Diverged replicas after a failover** (CloudNativePG #11251, #12028): re-seeding follows the
-  positions the election measured; a replica that applied a lost primary's segments up to a number
-  the new primary also reached is not detected. A lineage mark per promotion (the journal's
-  identity, or the promoting instance and sequence) compared by the puller would close it. Related:
-  a synchronous standby not ready at the failover is passed over for the asynchronous election and
+- [x] **Diverged replicas after a failover** (CloudNativePG #11251, #12028, v0.201.0): every
+  promotion starts a timeline (`<pod>-<epoch> <branch segment>` in the replication directory's
+  `timeline` history); the puller compares the timeline of the last segment it holds with the
+  primary's (`TIMELINE`), stops at another one (`DIVERGED`), and the operator re-seeds it
+  (`ReplicaDiverged`). Not checked: a replica cluster's archive follower. Still open, related: a
+  synchronous standby not ready at the failover is passed over for the asynchronous election and
   re-seeded (documented); CloudNativePG's quorum would hold the failover back instead.
 
 - [ ] **Export logs over OpenTelemetry** (CloudNativePG #11783, 1.31): the operator's logs, and
