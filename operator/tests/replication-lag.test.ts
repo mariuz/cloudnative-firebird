@@ -7,7 +7,7 @@ import { agentBin } from './helpers/implementations';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { KubeConfig, V1Pod } from '@kubernetes/client-node';
-import { computeLag, journalBehind, parseArchived, parsePosition, SegmentClient, segmentRetention } from '../src/utils/replication-lag';
+import { computeLag, journalBehind, parseArchived, parseDiverged, parsePosition, SegmentClient, segmentRetention } from '../src/utils/replication-lag';
 import { maxSegmentRetentionHours, RESEED_ANNOTATION } from '../src/utils/replication';
 import { REPLICATION_LAG_ANNOTATION } from '../src/utils/routing';
 import { FirebirdClusterController } from '../src/controllers/firebirdcluster.controller';
@@ -22,6 +22,18 @@ describe('replication lag computation', () => {
     expect(parsePosition(['OK 11 4096 1'])).toEqual({ sequence: 11, pending: 1 });
     expect(() => parsePosition(['ERR no replica control file'])).toThrow(/no replica control file/);
     expect(() => parsePosition([])).toThrow(/empty/);
+  });
+
+  it("parses a replica's DIVERGED reply", () => {
+    expect(parseDiverged(['OK 41 db-0-1700000000 db-2-1700000500'])).toEqual({
+      segment: 41,
+      timeline: 'db-0-1700000000',
+      primaryTimeline: 'db-2-1700000500',
+    });
+    expect(parseDiverged(['OK none'])).toBeUndefined();
+    // an agent without the request
+    expect(parseDiverged(['ERR bad request'])).toBeUndefined();
+    expect(parseDiverged([])).toBeUndefined();
     expect(() => parseArchived(['ERR unauthorized'])).toThrow(/unauthorized/);
   });
 
@@ -498,6 +510,78 @@ describe('replication lag reconciliation', () => {
     const forbidden = vi.fn().mockRejectedValue(Object.assign(new Error('forbidden'), { code: 403 }));
     const t = setup([pod('db-0'), pod('db-1', { [REPLICATION_LAG_ANNOTATION]: '7' })], replies, { patchNamespacedPod: forbidden });
     await expect(t.controller.reconcile({ ...cluster, spec: { ...cluster.spec, instances: 2 } })).rejects.toThrow('forbidden');
+  });
+
+  it("re-seeds a replica whose segments diverged from the primary's timeline", async () => {
+    const s = setup([pod('db-0'), pod('db-1'), pod('db-2')], {
+      'db-0 ARCHIVED': ['40 20', '45 5'],
+      'db-1 POSITION': ['OK 41 100 0'],
+      'db-1 DIVERGED': ['OK 41 db-0-1700000000 db-2-1700000500'],
+      'db-2 POSITION': ['OK 45 100 0'],
+      'db-2 DIVERGED': ['OK none'],
+    });
+    await s.controller.reconcile(cluster);
+    expect(s.client).toHaveBeenCalledWith('db-1.db-headless.prod.svc', 3051, 'masterkey DIVERGED');
+    const warnings = s.fn('createNamespacedEvent').mock.calls.map((c) => c[0].body).filter((e) => e.reason === 'ReplicaDiverged');
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatchObject({ type: 'Warning' });
+    expect(warnings[0].message).toBe(
+      "db-1 holds changes the primary db-0 does not have (its segment 41 is of timeline db-0-1700000000, the primary's is of db-2-1700000500): " +
+        "a lost primary's, applied before a failover; re-seeding it",
+    );
+    // the journal is not behind it: only the timeline tells
+    expect(s.fn('createNamespacedEvent').mock.calls.some((c) => c[0].body.reason === 'JournalBehindReplicas')).toBe(false);
+    const reseeds = s.fn('patchNamespacedPod').mock.calls.filter((c) => c[0].body?.metadata?.annotations?.[RESEED_ANNOTATION]);
+    expect(reseeds.map((c) => [c[0].name, c[0].body.metadata.annotations[RESEED_ANNOTATION]])).toEqual([['db-1', 'true']]);
+    expect(s.status().replicationStatus.replicas).toMatchObject([
+      { name: 'db-1', appliedSequence: 41, diverged: { segment: 41, timeline: 'db-0-1700000000', primaryTimeline: 'db-2-1700000500' } },
+      { name: 'db-2', appliedSequence: 45 },
+    ]);
+    expect(s.status().replicationStatus.replicas[1].diverged).toBeUndefined();
+    const exported = metrics.render();
+    expect(exported).toContain('firebird_replication_diverged{namespace="prod",cluster="db",pod="db-1"} 1\n');
+    expect(exported).toContain('firebird_replication_diverged{namespace="prod",cluster="db",pod="db-2"} 0\n');
+    expect(exported).toMatch(/firebird_replication_diverged_reseeds_total\{namespace="prod",cluster="db",pod="db-1"\} [1-9]/);
+    expect(exported).not.toContain('firebird_replication_diverged_reseeds_total{namespace="prod",cluster="db",pod="db-2"}');
+  });
+
+  it("re-seeds a replica whose declarative database diverged, and leaves one annotated already", async () => {
+    const sales = {
+      metadata: { name: 'sales', namespace: 'prod' },
+      spec: { clusterName: 'db' },
+      status: { instances: [{ name: 'db-0', volume: 'v' }] },
+    };
+    const s = setup(
+      [pod('db-0'), pod('db-1'), pod('db-2', { [RESEED_ANNOTATION]: 'true' })],
+      {
+        'db-0 ARCHIVED': ['22 10'],
+        'db-1 POSITION': ['OK 22 100 0'],
+        'db-2 POSITION': ['OK 22 100 0'],
+        'db-0 DB sales.fdb ARCHIVED': ['7 300', '9 30'],
+        'db-1 DB sales.fdb POSITION': ['OK 8 50 0'],
+        'db-1 DB sales.fdb DIVERGED': ['OK 8 db-0-1 db-1-2'],
+        'db-2 DB sales.fdb POSITION': ['OK 8 50 0'],
+        'db-2 DB sales.fdb DIVERGED': ['OK 8 db-0-1 db-1-2'],
+      },
+      {
+        listNamespacedCustomObject: vi.fn(async ({ plural }: { plural: string }) => ({ items: plural === 'firebirddatabases' ? [sales] : [] })),
+      },
+    );
+    await s.controller.reconcile(cluster);
+    expect(s.client).toHaveBeenCalledWith('db-1.db-headless.prod.svc', 3051, 'masterkey DB sales.fdb DIVERGED');
+    const warnings = s.fn('createNamespacedEvent').mock.calls.map((c) => c[0].body).filter((e) => e.reason === 'ReplicaDiverged');
+    expect(warnings.map((e) => e.message)).toEqual([
+      "db-1 holds changes the primary db-0 does not have (sales.fdb: its segment 8 is of timeline db-0-1, the primary's is of db-1-2): " +
+        "a lost primary's, applied before a failover; re-seeding it",
+    ]);
+    const reseeds = s.fn('patchNamespacedPod').mock.calls.filter((c) => c[0].body?.metadata?.annotations?.[RESEED_ANNOTATION]);
+    expect(reseeds.map((c) => c[0].name)).toEqual(['db-1']);
+    expect(s.status().replicationStatus.replicas[0]).toMatchObject({
+      name: 'db-1',
+      databases: [{ database: 'sales.fdb', diverged: { segment: 8, timeline: 'db-0-1', primaryTimeline: 'db-1-2' } }],
+    });
+    expect(s.status().replicationStatus.replicas[0].diverged).toBeUndefined();
+    expect(metrics.render()).toContain('firebird_replication_diverged{namespace="prod",cluster="db",pod="db-1"} 1\n');
   });
 
   it('does not patch an unchanged annotation, and skips measuring without replicas', async () => {

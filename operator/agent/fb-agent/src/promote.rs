@@ -17,6 +17,7 @@ use crate::seed::{exclusive, pause_until_applied, wait_for};
 use crate::sql::{Database, Failed};
 use crate::state::State;
 use crate::status::{control_file, control_path, set_header_sequence, slurp, Files};
+use crate::timeline;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
@@ -106,8 +107,19 @@ pub fn promote(
     let journal_floor = files.base.join("journal-floor");
     let bootstrap_copy = files.base.join("bootstrap-seed.fdb.tmp");
     let mut progress = Progress::default();
+    // the timeline history as it was: a promotion that fails leaves no timeline of its own
+    let history = fs::read_to_string(files.base.join(timeline::HISTORY)).ok();
     let done = run(files, database, limits, state, archived, now, &mode, &mut progress, client);
     if let Err(error) = &done {
+        let path = files.base.join(timeline::HISTORY);
+        match &history {
+            Some(text) => {
+                let _ = write_file(&path, text);
+            }
+            None => {
+                let _ = fs::remove_file(&path);
+            }
+        }
         // back to a replica the offline promotion can still take over
         if progress.writable {
             let _ = database.replica_read_only();
@@ -203,6 +215,9 @@ fn run(
             sequence = sequence.max(seen);
         }
     }
+    // its timeline (timeline.rs) branches after the last segment it has, whatever the archive holds
+    let branch = sequence;
+    let timeline_id = timeline::new_id(&files.pod, now);
     // segments sequence+1..archived of the archive are not in this lineage
     let mut lineage = None;
     if let Some(archived) = archived.filter(|archived| *archived > sequence) {
@@ -264,6 +279,9 @@ fn run(
         if !write_file(&files.base.join("journal-floor"), &format!("{sequence}\n")) {
             return Err("cannot write the journal floor".into());
         }
+        // the new timeline, before the journal has a segment of it: a replica that lists one
+        // finds the promotion in the history it asks for next
+        timeline::promoted(&files.base, &timeline_id, branch).map_err(|e| format!("cannot record the timeline: {e}"))?;
         // the replica's journal and archive (the new journal starts empty) and the offline
         // bootstrap seed new replicas can start from, taken while nothing has the database open
         if let Some(journal) = &limits.journal {
@@ -339,7 +357,7 @@ fn run(
     let _ = writeln!(client, "OK {sequence} {rounds}");
     let _ = client.flush();
     println!(
-        "promoted in place: the journal continues after segment {sequence}{}",
+        "promoted in place: the journal continues after segment {sequence}, on timeline {timeline_id} (branched after {branch}){}",
         if rounds > 1 {
             format!(" (header written {rounds} times)")
         } else {

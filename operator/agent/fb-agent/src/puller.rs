@@ -12,6 +12,7 @@
 use crate::client::{now, open, var};
 use crate::databases::{self, request_about};
 use crate::server::segment_name;
+use crate::timeline::{self, Verdict};
 use std::fs::{self, File};
 use std::io::{self, BufRead, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -128,6 +129,11 @@ impl Puller {
         let flagged = self.flag("sync-standby").is_some_and(|p| p.exists());
         if named || flagged {
             if named && flagged {
+                // attached to this primary: its changes are the primary's, and so is its history
+                // (a standby promoted later branches off the primary's latest timeline)
+                if let (Some(base), Some(theirs)) = (&self.base, self.primary_timeline(&primary)) {
+                    self.take_timeline(base, &primary, &theirs, "the synchronous standby follows it");
+                }
                 let seen = segments
                     .iter()
                     .filter_map(|n| n.rsplit_once(".journal-")?.1.parse::<u64>().ok())
@@ -150,6 +156,11 @@ impl Puller {
         if let Some(path) = &standby_seen {
             let _ = fs::remove_file(path);
         }
+        // asked after the list: a primary promoted meanwhile lists its own segments only once
+        // its history has the promotion
+        if !self.follows_timeline(&primary, &last) {
+            return Ok(None);
+        }
         segments.sort();
         for name in segments {
             if !last.is_empty() && name <= last {
@@ -161,6 +172,79 @@ impl Puller {
             last = name;
         }
         Ok(Some(primary))
+    }
+
+    /// The primary's timeline history (timeline.rs); None from a server without TIMELINE, or
+    /// without a history.
+    fn primary_timeline(&self, primary: &str) -> Option<Vec<timeline::Entry>> {
+        let mut text = String::new();
+        for line in open(primary, &self.about("TIMELINE"), Some(REQUEST_TIMEOUT)).ok()?.lines() {
+            let line = line.ok()?;
+            let line = line.trim_end_matches('\r');
+            if line == "." {
+                let history = timeline::parse(&text);
+                return (!history.is_empty()).then_some(history);
+            }
+            if line.starts_with("ERR") {
+                return None;
+            }
+            text.push_str(line);
+            text.push('\n');
+        }
+        None
+    }
+
+    /// Whether the segments this replica holds are the primary's (timeline.rs): false while the
+    /// last one is on another timeline than the primary's segment with that number; the
+    /// replica then waits to be re-seeded (`diverged`, which the operator reads with DIVERGED).
+    /// Otherwise, and where it cannot tell, it takes the primary's history as its own.
+    fn follows_timeline(&self, primary: &str, last: &str) -> bool {
+        let Some(base) = &self.base else { return true };
+        let Some(theirs) = self.primary_timeline(primary) else {
+            return true;
+        };
+        let ours = timeline::read(base);
+        let held = timeline::held(last, &self.source);
+        let flag = base.join(timeline::DIVERGED);
+        match timeline::verdict(&ours, held, &theirs) {
+            Verdict::Diverged { ours, theirs } => {
+                let found = format!("{held} {ours} {theirs}");
+                if slurp(&flag) != found {
+                    let _ = write_atomic(&flag, &format!("{found}\n"));
+                    println!(
+                        "diverged from the primary {primary}: segment {held} here is of timeline {ours}, the primary's is of {theirs}; not applying the journal (re-seed this replica)"
+                    );
+                }
+                false
+            }
+            verdict => {
+                if flag.exists() {
+                    let _ = fs::remove_file(&flag);
+                    println!("the primary {primary} is on this replica's timeline again");
+                }
+                let how = if verdict == Verdict::Follows {
+                    "this replica follows it"
+                } else {
+                    "taken as is"
+                };
+                self.take_timeline(base, primary, &theirs, how);
+                true
+            }
+        }
+    }
+
+    /// Takes the primary's timeline history as this replica's, when it differs.
+    fn take_timeline(&self, base: &Path, primary: &str, theirs: &[timeline::Entry], how: &str) {
+        if timeline::read(base) == theirs {
+            return;
+        }
+        match timeline::write(base, theirs) {
+            Ok(()) => println!(
+                "timeline {} of the primary {primary} ({how})",
+                theirs.last().map(|e| e.id.as_str()).unwrap_or("")
+            ),
+            Err(err) => println!("cannot record the timeline history: {err}"),
+        }
     }
 
     /// Waits on the primary's segment server for a segment after the last one fetched, for at most

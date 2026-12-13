@@ -27,6 +27,8 @@ describe.each(implementations)('segment puller: $name', ({ available, command })
   let segments: Record<string, Buffer>;
   let syncTo: string;
   let listReply: string | undefined;
+  /** its timeline history (TIMELINE); undefined: a server without the request */
+  let history: string | undefined;
   let requests: string[];
   const extra: Server[] = [];
 
@@ -74,6 +76,7 @@ describe.each(implementations)('segment puller: $name', ({ available, command })
     requests = [];
     syncTo = 'none';
     listReply = undefined;
+    history = undefined;
     segments = {
       'mydb.fdb.journal-000000007': Buffer.from('seven'),
       'mydb.fdb.journal-000000008': Buffer.alloc(200_000, 8),
@@ -82,6 +85,7 @@ describe.each(implementations)('segment puller: $name', ({ available, command })
       requests.push(request);
       if (request === 'LIST') return void sock.end(listReply ?? `${Object.keys(segments).join('\n')}\nnot-a-segment\n.\n`);
       if (request === 'SYNCTO') return void sock.end(`OK ${syncTo}\n`);
+      if (request === 'TIMELINE' && history !== undefined) return void sock.end(`${history}.\n`);
       const name = /^GET (\S+)$/.exec(request)?.[1];
       if (name && segments[name]) {
         sock.write(`OK ${segments[name].length}\n`);
@@ -106,7 +110,9 @@ describe.each(implementations)('segment puller: $name', ({ available, command })
     expect(readdirSync(source()).sort()).toEqual(['mydb.fdb.journal-000000007', 'mydb.fdb.journal-000000008']);
     expect(readFileSync(join(source(), 'mydb.fdb.journal-000000007'), 'utf8')).toBe('seven');
     expect(readFileSync(join(source(), 'mydb.fdb.journal-000000008')).equals(segments['mydb.fdb.journal-000000008'])).toBe(true);
-    expect(requests.slice(0, 4)).toEqual(['LIST', 'SYNCTO', 'GET mydb.fdb.journal-000000007', 'GET mydb.fdb.journal-000000008']);
+    // the timeline asked after the list (a server without TIMELINE: nothing checked)
+    expect(requests.slice(0, 5)).toEqual(['LIST', 'SYNCTO', 'TIMELINE', 'GET mydb.fdb.journal-000000007', 'GET mydb.fdb.journal-000000008']);
+    expect(read('timeline')).toBeUndefined();
     expect(out).toContain(`segment puller: source=${source()} primary-file=${join(dir, 'primary')}\n`);
     // the position file is written before the line about the segment reaches this process
     await waitFor(() => out.includes('fetched mydb.fdb.journal-000000008 from 127.0.0.1\n'), 'the line about the second segment');
@@ -162,8 +168,14 @@ describe.each(implementations)('segment puller: $name', ({ available, command })
   it.skipIf(!available)('a synchronous standby records the last archived segment instead of applying the journal', async () => {
     syncTo = 'db-0.db-headless,db-1.db-headless';
     writeFileSync(join(dir, 'sync-standby'), '');
+    writeFileSync(join(dir, 'timeline'), 'db-0-100 0\n');
+    history = 'db-0-100 0\ndb-2-200 5\n';
     start();
     await waitFor(() => read('sync-seen') === '8\n', 'the last archived segment');
+    // attached to the primary: it takes the primary's history (a standby promoted later branches
+    // off the latest timeline)
+    await waitFor(() => read('timeline') === history, "the primary's history");
+    expect(out).toContain('timeline db-2-200 of the primary 127.0.0.1 (the synchronous standby follows it)\n');
     segments['mydb.fdb.journal-000000012'] = Buffer.from('x');
     await waitFor(() => read('sync-seen') === '12\n', 'segment 12 seen');
     expect(requests.some((r) => r.startsWith('GET'))).toBe(false);
@@ -194,6 +206,59 @@ describe.each(implementations)('segment puller: $name', ({ available, command })
     rmSync(join(dir, 'sync-standby'));
     syncTo = 'db-10.db-headless';
     await waitFor(() => read('.last-pulled') === 'mydb.fdb.journal-000000008\n', 'both segments');
+  });
+
+  it.skipIf(!available)("takes the primary's timeline history while it follows it", async () => {
+    writeFileSync(join(dir, '.last-pulled'), 'mydb.fdb.journal-000000006\n');
+    // no history of its own yet: the primary's, as is
+    history = 'db-0-100 0\n';
+    start();
+    await waitFor(() => read('.last-pulled') === 'mydb.fdb.journal-000000008\n', 'both segments');
+    expect(read('timeline')).toBe('db-0-100 0\n');
+    expect(out).toContain('timeline db-0-100 of the primary 127.0.0.1 (taken as is)\n');
+    // a promotion after segment 8, the last one it has: still the same data
+    history = 'db-0-100 0\ndb-2-200 8\n';
+    await waitFor(() => read('timeline') === history, 'the new history');
+    expect(out).toContain('timeline db-2-200 of the primary 127.0.0.1 (this replica follows it)\n');
+    segments['mydb.fdb.journal-000000009'] = Buffer.from('nine');
+    await waitFor(() => read('.last-pulled') === 'mydb.fdb.journal-000000009\n', 'the new timeline\'s segment');
+    expect(existsSync(join(dir, 'diverged'))).toBe(false);
+  });
+
+  it.skipIf(!available)("stops at a primary whose journal diverged from what it holds, until it follows the replica's timeline again", async () => {
+    // segments up to 8 of the lost primary's timeline; the new primary branched after 7
+    writeFileSync(join(dir, 'timeline'), 'db-0-100 0\n');
+    writeFileSync(join(dir, '.last-pulled'), 'mydb.fdb.journal-000000008\n');
+    history = 'db-0-100 0\ndb-2-200 7\n';
+    segments['mydb.fdb.journal-000000009'] = Buffer.from('nine');
+    start();
+    await waitFor(() => read('diverged') === '8 db-0-100 db-2-200\n', 'the divergence');
+    expect(out).toContain(
+      'diverged from the primary 127.0.0.1: segment 8 here is of timeline db-0-100, the primary\'s is of db-2-200; not applying the journal (re-seed this replica)\n',
+    );
+    await polls(2);
+    expect(requests.some((r) => r.startsWith('GET'))).toBe(false);
+    expect(read('timeline')).toBe('db-0-100 0\n');
+    // said once
+    expect(out.match(/diverged from the primary/g)).toHaveLength(1);
+    // (a primary on the replica's timeline again: it goes on)
+    history = 'db-0-100 0\n';
+    await waitFor(() => read('.last-pulled') === 'mydb.fdb.journal-000000009\n', 'segment 9');
+    expect(existsSync(join(dir, 'diverged'))).toBe(false);
+    expect(out).toContain("the primary 127.0.0.1 is on this replica's timeline again\n");
+  });
+
+  it.skipIf(!available)('counts the segment its control file applied as held', async () => {
+    writeFileSync(join(dir, 'timeline'), 'db-0-100 0\n');
+    const control = Buffer.alloc(40);
+    control.write('FBREPLCTL', 0, 'latin1');
+    control.writeUInt16LE(1, 10);
+    control.writeBigUInt64LE(8n, 16);
+    writeFileSync(join(source(), '{6A0B3C1D-0000-4000-8000-000000000001}'), control);
+    history = 'db-0-100 0\ndb-2-200 7\n';
+    start();
+    await waitFor(() => read('diverged') === '8 db-0-100 db-2-200\n', 'the divergence');
+    expect(requests.some((r) => r.startsWith('GET'))).toBe(false);
   });
 
   it.skipIf(!available)('reports a refused listing and a short segment, leaves no partial segment, and tries again', async () => {

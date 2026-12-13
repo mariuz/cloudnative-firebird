@@ -127,7 +127,7 @@ import {
   pendingDropsConfigMapName,
 } from '../utils/pending-drops';
 import { firebirdUsername } from '../utils/users';
-import { metrics, recordAheadReseed, recordClusterMetrics, recordPromotion, recordReconcile } from '../utils/metrics';
+import { metrics, recordAheadReseed, recordClusterMetrics, recordDivergedReseed, recordPromotion, recordReconcile } from '../utils/metrics';
 import { RESEED_VOLUME, dataClaimName, planVolumeRecreation } from '../utils/volume-recreation';
 import { UNSCHEDULABLE_GRACE_SECONDS, maintenanceRecreatesVolumes, maintenanceVolumeRecreations } from '../utils/maintenance';
 import { EventReason, EventRecorder, EventType } from '../utils/events';
@@ -218,6 +218,7 @@ import {
   computeLag,
   journalBehind,
   parseArchived,
+  parseDiverged,
   parsePosition,
   segmentRequest,
   segmentRetention,
@@ -251,6 +252,7 @@ import {
   MajorUpgradeStatus,
   ReplicaClusterStatus,
   ReplicaLagStatus,
+  TimelineDivergence,
   VolumeRecreationStatus,
   SegmentRetentionStatus,
   RollingUpdateStatus,
@@ -2819,6 +2821,8 @@ export class FirebirdClusterController {
       try {
         const position = parsePosition(await this.segmentClient(host(podName), SEGMENT_PORT, `${token} POSITION`));
         entry = { name: podName, appliedSequence: position.sequence, pendingSegments: position.pending, ...computeLag(archived, position.sequence) };
+        const diverged = await this.divergence(host(podName), token, '');
+        if (diverged) entry.diverged = diverged;
       } catch (err) {
         entry = { name: podName, error: err instanceof Error ? err.message : String(err) };
       }
@@ -2852,6 +2856,8 @@ export class FirebirdClusterController {
         try {
           const position = parsePosition(await this.segmentClient(host(entry.name), SEGMENT_PORT, `${token} DB ${file} POSITION`));
           lag = { database: file, appliedSequence: position.sequence, pendingSegments: position.pending, ...computeLag(archivedDb, position.sequence) };
+          const diverged = await this.divergence(host(entry.name), token, `DB ${file} `);
+          if (diverged) lag.diverged = diverged;
         } catch (err) {
           lag = { database: file, error: err instanceof Error ? err.message : String(err) };
         }
@@ -2898,6 +2904,9 @@ export class FirebirdClusterController {
         if (annotated) recordAheadReseed(cluster, podName);
       }
     }
+    // replicas whose puller stopped at segments of another timeline than the primary's (the agent's
+    // timeline.rs): they hold a lost primary's changes, which only a re-seed removes
+    await this.reseedDiverged(cluster, primaryPod, pods, replicas, log);
     // the primary keeps the segments the replicas (ready or not) have not applied yet
     const replicaNames = Array.from({ length: cluster.spec.instances }, (_, i) => `${name}-${i}`).filter(
       (pod) => pod !== primaryPod,
@@ -2913,6 +2922,64 @@ export class FirebirdClusterController {
       replicas: replicas.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true })),
       segmentRetention: retention,
     };
+  }
+
+  /**
+   * A replica's DIVERGED (about the cluster database, or `DB <file> ` before it): undefined while
+   * it follows the primary, and from an agent without the request
+   */
+  private async divergence(host: string, token: string, about: string): Promise<TimelineDivergence | undefined> {
+    try {
+      return parseDiverged(await this.segmentClient(host, SEGMENT_PORT, `${token} ${about}DIVERGED`));
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Re-seeds the replicas whose segments diverged from the primary's timeline (ReplicaDiverged), as
+   * the reseed annotation does: their puller stopped, and the seed is of the primary's timeline.
+   */
+  private async reseedDiverged(
+    cluster: FirebirdCluster,
+    primaryPod: string,
+    pods: V1Pod[],
+    replicas: ReplicaLagStatus[],
+    log: Logger,
+  ): Promise<void> {
+    const namespace = cluster.metadata.namespace ?? 'default';
+    const byName = new Map(pods.map((p) => [p.metadata?.name, p]));
+    for (const entry of replicas) {
+      const found = [
+        ...(entry.diverged ? [{ database: undefined as string | undefined, ...entry.diverged }] : []),
+        ...(entry.databases ?? []).filter((d) => d.diverged).map((d) => ({ database: d.database as string | undefined, ...d.diverged! })),
+      ];
+      // (a replica ahead of the primary's journal was annotated already)
+      if (!found.length || entry.aheadOfPrimary || byName.get(entry.name)?.metadata?.annotations?.[RESEED_ANNOTATION]) continue;
+      const what = found
+        .map(
+          (d) =>
+            `${d.database ? `${d.database}: ` : ''}its segment ${d.segment} is of timeline ${d.timeline}, the primary's is of ${d.primaryTimeline}`,
+        )
+        .join('; ');
+      log.warn({ pod: entry.name, diverged: found }, 'Replica diverged from the primary timeline: re-seeding it');
+      const annotated = await this.ifPodExists(
+        this.coreApi.patchNamespacedPod(
+          { name: entry.name, namespace, body: { metadata: { annotations: { [RESEED_ANNOTATION]: 'true' } } } },
+          MERGE_PATCH,
+        ),
+        entry.name,
+        log,
+      );
+      if (!annotated) continue;
+      recordDivergedReseed(cluster, entry.name);
+      await this.event(
+        cluster,
+        'Warning',
+        EventReason.ReplicaDiverged,
+        `${entry.name} holds changes the primary ${primaryPod} does not have (${what}): a lost primary's, applied before a failover; re-seeding it`,
+      );
+    }
   }
 
   /** Tells the primary's segment server which archived segments the replicas still need */

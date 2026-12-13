@@ -9,7 +9,7 @@
 //!                                          (host:port) or SEGMENT_PORT (0: a free port);
 //!                                          ISC_PASSWORD, AUTH_WINDOW_SECONDS
 //!   fb-agent puller                        the replicas' segment puller (puller.rs)
-//!   fb-agent fetch-seed | replica-control | set-repl-seq | reposition
+//!   fb-agent fetch-seed | replica-control | set-repl-seq | timeline-promoted | reposition
 //!                                          the replication init container's helpers (init.rs)
 //!   fb-agent lease-holder                  the primary Lease holder sidecar (lease.rs)
 //!   fb-agent metrics-exporter              the custom metrics exporter sidecar (metrics.rs)
@@ -37,6 +37,7 @@ mod server;
 mod sql;
 mod state;
 mod status;
+mod timeline;
 mod tls;
 
 use client::{now, var};
@@ -153,10 +154,11 @@ fn main() -> ExitCode {
         }
         ["replica-control", arguments @ ..] => init::replica_control(arguments),
         ["set-repl-seq", database, sequence] => init::set_sequence(database, sequence),
+        ["timeline-promoted", directory, id, branch] => init::timeline_promoted(directory, id, branch),
         ["reposition", sequence, control] => init::reposition(sequence, control),
         ["segment-server"] => server::run(),
         _ => {
-            eprintln!("usage: fb-agent version | request <host> <request...> | serve | puller | isolation-check | fetch-seed <host> <file> | databases | replica-control ... | set-repl-seq <database> <sequence> | reposition <U> <control> | lease-holder | metrics-exporter | objects ... | backup-file ... | fetch-segments | pitr-plan ... | cut-segment <file> <length> | switchover | failover | sync-standby | segment-server");
+            eprintln!("usage: fb-agent version | request <host> <request...> | serve | puller | isolation-check | fetch-seed <host> <file> | databases | replica-control ... | set-repl-seq <database> <sequence> | timeline-promoted <dir> <id> <branch> | reposition <U> <control> | lease-holder | metrics-exporter | objects ... | backup-file ... | fetch-segments | pitr-plan ... | cut-segment <file> <length> | switchover | failover | sync-standby | segment-server");
             return ExitCode::from(2);
         }
     };

@@ -827,6 +827,12 @@ export interface ReplicaLagStatus {
    * primary (JournalBehindReplicas) and is re-seeded
    */
   aheadOfPrimary?: boolean;
+  /**
+   * The replica holds segments of another timeline than the primary's segments with those numbers
+   * (a lost primary's, applied before a failover): its puller stopped, and it is re-seeded
+   * (ReplicaDiverged)
+   */
+  diverged?: TimelineDivergence;
   /** Why the position could not be measured */
   error?: string;
   /**
@@ -844,8 +850,23 @@ export interface DatabaseLagStatus {
   pendingSegments?: number;
   lagSegments?: number;
   lagSeconds?: number;
+  /** Its segments diverged from the primary's (as ReplicaLagStatus.diverged) */
+  diverged?: TimelineDivergence;
   /** Why it could not be measured (e.g. the replica has no copy yet) */
   error?: string;
+}
+
+/**
+ * A replica whose last segment is on another timeline than the primary's segment with that number
+ * (the agent's timeline.rs: a timeline per promotion, `DIVERGED`)
+ */
+export interface TimelineDivergence {
+  /** The last segment the replica holds */
+  segment: number;
+  /** The timeline that segment is on at the replica */
+  timeline: string;
+  /** The timeline the primary's segment with that number is on */
+  primaryTimeline: string;
 }
 
 /**

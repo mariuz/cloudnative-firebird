@@ -90,6 +90,7 @@ describe('the Rust agent in the instance pods', () => {
       '"$FB_AGENT" request',
       '"$FB_AGENT" set-repl-seq',
       '"$FB_AGENT" set-repl-seq',
+      '"$FB_AGENT" timeline-promoted',
       '"$FB_AGENT" version',
     ]);
     // the former name of the script (pods that opted into the agent before v0.170.0) is gone (v0.172.0)

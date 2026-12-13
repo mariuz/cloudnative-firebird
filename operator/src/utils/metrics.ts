@@ -99,6 +99,7 @@ export function recordClusterMetrics(cluster: FirebirdCluster, status: Partial<F
       'firebird_replication_pending_segments',
       'firebird_replication_applied_sequence',
       'firebird_replication_ahead_of_primary',
+      'firebird_replication_diverged',
       'firebird_replication_last_archived_sequence',
       'firebird_cluster_phase',
     ],
@@ -138,6 +139,12 @@ export function recordClusterMetrics(cluster: FirebirdCluster, status: Partial<F
       labels,
       r.aheadOfPrimary ? 1 : 0,
     );
+    metrics.set(
+      'firebird_replication_diverged',
+      "1 when the replica holds segments of another timeline than the primary's (a lost primary's): it is re-seeded",
+      labels,
+      r.diverged || r.databases?.some((d) => d.diverged) ? 1 : 0,
+    );
   }
 }
 
@@ -146,6 +153,15 @@ export function recordAheadReseed(cluster: FirebirdCluster, pod: string): void {
   metrics.inc(
     'firebird_replication_ahead_reseeds_total',
     'Re-seeds the operator started for replicas ahead of the primary journal (JournalBehindReplicas)',
+    { namespace: cluster.metadata.namespace ?? 'default', cluster: cluster.metadata.name, pod },
+  );
+}
+
+/** Counts a re-seed the operator started for a replica whose segments diverged from the primary's timeline */
+export function recordDivergedReseed(cluster: FirebirdCluster, pod: string): void {
+  metrics.inc(
+    'firebird_replication_diverged_reseeds_total',
+    "Re-seeds the operator started for replicas whose segments diverged from the primary's timeline (ReplicaDiverged)",
     { namespace: cluster.metadata.namespace ?? 'default', cluster: cluster.metadata.name, pod },
   );
 }

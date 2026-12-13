@@ -145,7 +145,7 @@ and the operator Deployment pinned to the release's image. One apply installs or
 # the latest release
 kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/latest/download/cloudnative-firebird.yaml
 # a release by version
-kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/download/v0.200.0/cloudnative-firebird-0.200.0.yaml
+kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/download/v0.201.0/cloudnative-firebird-0.201.0.yaml
 ```
 
 The manifest is built by `hack/release/bundle.sh` from `config/crds` and `config/deploy` (the
@@ -163,7 +163,7 @@ optional PodMonitor (`charts/cloudnative-firebird/values.yaml`). It is pushed to
 
 ```bash
 helm install cloudnative-firebird oci://ghcr.io/mariuz/charts/cloudnative-firebird \
-  --version 0.200.0 -n cloudnative-firebird-system --create-namespace
+  --version 0.201.0 -n cloudnative-firebird-system --create-namespace
 # from a checkout
 helm install cloudnative-firebird charts/cloudnative-firebird -n cloudnative-firebird-system --create-namespace
 ```
@@ -240,7 +240,7 @@ push to `main`:
 
 | Tag | What it is |
 |-----|------------|
-| `<version>` (e.g. `0.200.0`) | A release: the operator's version (`kubectl firebird version`, `PLUGIN_VERSION` in `operator/src/plugin/cli.ts`), published once, when the version first reaches `main`, together with the git tag `v<version>` and the GitHub Release carrying the install manifest. `config/deploy/deployment.yaml` pins it, so a checkout of a release deploys that release; `hack/release/version.sh` checks both agree (also a unit test), and that ROADMAP.md has an entry marked with the version: the GitHub Release's notes are that entry (`hack/release/notes.sh`), the image with its digest and the install commands (since v0.129.0). |
+| `<version>` (e.g. `0.201.0`) | A release: the operator's version (`kubectl firebird version`, `PLUGIN_VERSION` in `operator/src/plugin/cli.ts`), published once, when the version first reaches `main`, together with the git tag `v<version>` and the GitHub Release carrying the install manifest. `config/deploy/deployment.yaml` pins it, so a checkout of a release deploys that release; `hack/release/version.sh` checks both agree (also a unit test), and that ROADMAP.md has an entry marked with the version: the GitHub Release's notes are that entry (`hack/release/notes.sh`), the image with its digest and the install commands (since v0.129.0). |
 | `latest` | The current `main`, published on every push that passed CI. |
 | `sha-<commit>` | The build of one commit of `main`. |
 
@@ -916,6 +916,8 @@ alerting on it needs no exporter sidecar:
 | `firebird_replication_applied_sequence` | `namespace`, `cluster`, `pod` | Segment applied by the replica |
 | `firebird_replication_ahead_of_primary` | `namespace`, `cluster`, `pod` | 1 when the replica applied a later segment than the primary last archived: it no longer follows the primary and is re-seeded (`JournalBehindReplicas`, `status.replicationStatus.replicas[].aheadOfPrimary`; v0.148.0) |
 | `firebird_replication_ahead_reseeds_total` | `namespace`, `cluster`, `pod` | Re-seeds the operator started for replicas ahead of the primary's journal (counter, v0.148.0) |
+| `firebird_replication_diverged` | `namespace`, `cluster`, `pod` | 1 when the replica holds segments of another timeline than the primary's: a lost primary's (`ReplicaDiverged`, `status.replicationStatus.replicas[].diverged`; v0.201.0) |
+| `firebird_replication_diverged_reseeds_total` | `namespace`, `cluster`, `pod` | Re-seeds the operator started for replicas whose segments diverged from the primary's timeline (counter, v0.201.0) |
 | `firebird_promotions_total` | `namespace`, `cluster`, `kind`, `mode` | Promotions of a new primary by `kind` (`switchover`, `failover`) and `mode` (`in_place`, or `offline`: the target restarted to be promoted) (counter, v0.149.0) |
 | `firebird_promotion_header_retries_total` | `namespace`, `cluster` | Header rounds in-place promotions repeated because the server went online without the replication sequence written (counter, `PromotionHeaderRetried` warnings; ISSUES.md issue 10; v0.149.0) |
 | `firebird_operator_reconciles_total` | `namespace`, `cluster`, `result` | Reconciles by result (`success`, `error`) |
@@ -1103,6 +1105,28 @@ applied a later segment than the primary last archived. Such replicas no longer 
 and since v0.145.0 the operator re-seeds them as the reseed annotation does. It first lists the
 archive again after measuring the replicas, so a segment archived and applied in between is not
 taken for one.
+
+**Timelines** (since v0.201.0). A position alone cannot tell a replica that applied a lost primary's
+segments apart from one that follows the new primary, once the new primary has journaled as far: a
+replica that fetched the old primary's segment 41 before a failover that promoted a replica at 40
+skips the new primary's segment 41 as applied already and goes on from there on diverged data.
+So every promotion starts a timeline, as PostgreSQL's do. The replication directory holds the
+history in a `timeline` file, one `<id> <branch>` line per timeline (`<pod>-<epoch> <segment>`). The
+first primary starts it at segment 0, and each promotion, in place or offline, appends its own line
+after the last segment the promoted replica had, before its journal writes a segment. Each
+declarative database keeps a history of its own. Before it fetches anything, a replica's puller asks
+the primary for its history (`TIMELINE`). It checks which timeline the last segment it holds is on
+(fetched or applied, whichever is later): in its own history and in the primary's. The same one:
+it follows the primary and takes the primary's history as its own. Another one: it stops fetching
+and records what it found (`diverged`, which the segment server answers as `DIVERGED`). The
+operator asks every replica it measures. It records a `ReplicaDiverged` warning and
+`status.replicationStatus.replicas[].diverged` (`databases[].diverged` for a declarative
+database), and re-seeds the replica as the reseed annotation does. A seed drops the old history,
+and the replica takes the primary's again. A synchronous standby takes the primary's history without
+the check: it is attached to that primary. Where a side cannot tell, the replica goes on as
+before: a primary without `TIMELINE` (an earlier agent), a replica without a history yet (one
+from before v0.201.0, or just seeded), or a segment before a history's first branch (a replica
+promoted before it had one). A replica cluster's archive follower is not checked.
 
 ### Automatic Failover
 
@@ -2661,7 +2685,7 @@ The operator records Kubernetes events on its resources (CloudNativePG 1.29 / 1.
 
 | Resource | Reasons |
 |---|---|
-| `FirebirdCluster` | `ImageCatalogChanged`, `ImageCatalogUnresolved` (warning); `ManagedServiceConflict` (warning); `SwitchoverStarted`, `SwitchoverPromoting`, `SwitchoverCompleted`, `SwitchoverFailed` (warning); `PrimaryNotReady`, `FailoverStarted`, `FailingOver`, `FailoverFailed` (warnings), `FailoverCancelled`, `FailoverCompleted`, `PrimaryRejoined`, `PrimaryLeaseHeld`, `PrimaryLeaseDefaulted`, `PodAntiAffinityDefaulted`, `PrimaryLeaseMigrationStarted`, `PrimaryLeaseMigrated`, `PrimaryLeaseMigrationSkipped`; `SyncStandbyAttaching`, `SyncStandbyAttached`, `SyncStandbyDetaching`, `SyncStandbyDetached`, `SyncStandbyFailed` (warning); `TLSCertificateIgnored` (warning); `InstanceFenced`, `InstanceUnfenced`, `FencingFailed` (warning); `ReseedStarted`, `ReseedCompleted`; `RollingUpdate`, `RollingUpdateCompleted`; `ReplicaLagging`, `JournalBehindReplicas`, `PromotionHeaderRetried` (warnings); `VolumeResizing`, `VolumeResizeFailed` (warning); `ReplicaClusterRepositioning`, `ReplicaClusterFollowFailed` (warning), `ReplicaClusterPromoting`, `ReplicaClusterPromoted`; `ImageCheckStarted`, `ImageChecked`, `ImageRefused` (warning); `MajorUpgradeStarted`, `MajorUpgradeConverting`, `MajorUpgradeStarting`, `MajorUpgradeCompleted`, `MajorUpgradeFailed` (warning), `MajorUpgradeAbandoned`; `ReconcileFailed` (warning) |
+| `FirebirdCluster` | `ImageCatalogChanged`, `ImageCatalogUnresolved` (warning); `ManagedServiceConflict` (warning); `SwitchoverStarted`, `SwitchoverPromoting`, `SwitchoverCompleted`, `SwitchoverFailed` (warning); `PrimaryNotReady`, `FailoverStarted`, `FailingOver`, `FailoverFailed` (warnings), `FailoverCancelled`, `FailoverCompleted`, `PrimaryRejoined`, `PrimaryLeaseHeld`, `PrimaryLeaseDefaulted`, `PodAntiAffinityDefaulted`, `PrimaryLeaseMigrationStarted`, `PrimaryLeaseMigrated`, `PrimaryLeaseMigrationSkipped`; `SyncStandbyAttaching`, `SyncStandbyAttached`, `SyncStandbyDetaching`, `SyncStandbyDetached`, `SyncStandbyFailed` (warning); `TLSCertificateIgnored` (warning); `InstanceFenced`, `InstanceUnfenced`, `FencingFailed` (warning); `ReseedStarted`, `ReseedCompleted`; `RollingUpdate`, `RollingUpdateCompleted`; `ReplicaLagging`, `JournalBehindReplicas`, `ReplicaDiverged`, `PromotionHeaderRetried` (warnings); `VolumeResizing`, `VolumeResizeFailed` (warning); `ReplicaClusterRepositioning`, `ReplicaClusterFollowFailed` (warning), `ReplicaClusterPromoting`, `ReplicaClusterPromoted`; `ImageCheckStarted`, `ImageChecked`, `ImageRefused` (warning); `MajorUpgradeStarted`, `MajorUpgradeConverting`, `MajorUpgradeStarting`, `MajorUpgradeCompleted`, `MajorUpgradeFailed` (warning), `MajorUpgradeAbandoned`; `ReconcileFailed` (warning) |
 | `FirebirdBackup` | `BackupStarted`, `BackupCompleted`, `BackupFailed` (warning) |
 | `FirebirdScheduledBackup` | `ScheduleSuspended`, `ScheduleResumed`; `RestoreDrillStarted`, `RestoreDrillSucceeded`, `RestoreDrillFailed` (warning) |
 | `FirebirdRestore` | `RestoreStarted`, `RestoreCompleted`, `RestoreFailed` (warning) |
