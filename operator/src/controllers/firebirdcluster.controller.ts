@@ -1457,6 +1457,8 @@ export class FirebirdClusterController {
           // any ready attached standby (not one being detached): the lowest ordinal
           const promotable = attachedStandbys(sync)
             .filter((s) => !(sync?.phase === 'Detaching' && sync.standby === s))
+            // nor one being replaced: commits may already go to its replacement instead
+            .filter((s) => !(sync?.phase === 'Attaching' && sync.replacing === s))
             .filter((s) => { const p = podOf(s); return p && isPodReady(p) && !fenced.includes(s); })
             .sort((a, b) => Number(a.slice(name.length + 1)) - Number(b.slice(name.length + 1)));
           const primaryVersion = this.engineVersions.get(podOf(primaryPod)?.metadata?.uid ?? '');
@@ -3669,7 +3671,7 @@ export class FirebirdClusterController {
         ? synchronousMembers(status).map((pod) => ({
             pod,
             hold:
-              ((status.phase === 'Attaching' || status.phase === 'Detaching') && status.standby === pod) ||
+              ((status.phase === 'Attaching' || status.phase === 'Detaching') && (status.standby === pod || status.replacing === pod)) ||
               (pod === input.rollingTarget && handoverForUpdate(input)),
           }))
         : [];
@@ -3705,11 +3707,16 @@ export class FirebirdClusterController {
       }
       log.info({ action: step.action, standby: step.standby, primary: primaryPod }, `Synchronous standby: ${step.status.message}`);
       await persist(step.status);
-      await this.event(cluster, 'Normal', step.action === 'attach' ? EventReason.SyncStandbyAttaching : EventReason.SyncStandbyDetaching, step.status.message ?? '');
+      const reason = { attach: EventReason.SyncStandbyAttaching, detach: EventReason.SyncStandbyDetaching, replace: EventReason.SyncStandbyReplacing }[step.action];
+      await this.event(cluster, 'Normal', reason, step.status.message ?? '');
       try {
-        // the standbys that stay attached are named in every sync_replica change
-        const others = attachedStandbys(step.status).filter((pod) => pod !== step.standby);
-        await this.batchApi.createNamespacedJob({ namespace, body: withInheritedMetadata(cluster, buildSyncStandbyJob(cluster, step.action, primaryPod, step.standby, others)) });
+        // the standbys that stay attached are named in every sync_replica change (not a replaced one)
+        const replacing = step.status.replacing;
+        const others = attachedStandbys(step.status).filter((pod) => pod !== step.standby && pod !== replacing);
+        await this.batchApi.createNamespacedJob({
+          namespace,
+          body: withInheritedMetadata(cluster, buildSyncStandbyJob(cluster, step.action, primaryPod, step.standby, others, replacing)),
+        });
       } catch (err) {
         if ((err as { code?: number })?.code !== 409) throw err;
       }

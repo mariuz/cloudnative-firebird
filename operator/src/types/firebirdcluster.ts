@@ -1008,6 +1008,17 @@ export interface SynchronousReplicationConfiguration {
    */
   number?: number;
   /**
+   * Replacing an unavailable standby (since v0.202.0), the nearest Firebird comes to
+   * CloudNativePG's "any N of M" quorum: Firebird waits for every sync_replica, so a commit cannot
+   * complete on any number of standbys fewer than all of them. With this, a standby that has not
+   * been ready for standbyUnavailableSeconds is replaced by a ready, caught-up replica (any of the
+   * other replicas: the M) in one sync-standby Job, a single pause of writes, so commits stay
+   * synchronous on number standbys (the N). Until then commits fail (required) as without it.
+   * With no replica to replace it, required keeps waiting and preferred detaches it, as without
+   * this. Default false.
+   */
+  replaceUnavailable?: boolean;
+  /**
    * Failure-domain-aware standbys (since v0.198.0, CloudNativePG 1.31): labels of the instance pods
    * (e.g. a zone label of your own) whose values make a failure domain. A standby is chosen in
    * another failure domain than the primary's when a ready replica there can be attached; otherwise
@@ -1057,6 +1068,11 @@ export interface SynchronousStatus {
   unavailableSince?: string;
   /** A detach failed: not retried before this time */
   retryAfter?: string;
+  /**
+   * phase Attaching: the unavailable standby that standby replaces (synchronous.replaceUnavailable),
+   * detached in the same Job
+   */
+  replacing?: string;
   /** A rebalance under way (synchronous.rebalance): the standby replaced, and the replica replacing it */
   rebalance?: { replacing: string; by: string; time: string };
 }

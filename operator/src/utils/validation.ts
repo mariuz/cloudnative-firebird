@@ -159,6 +159,18 @@ export function validateClusterSpec(cluster: FirebirdCluster): void {
         `Invalid replication synchronous.dataDurability: ${sync.dataDurability}. Must be required or preferred.`,
       );
     }
+    if (sync?.replaceUnavailable !== undefined) {
+      if (typeof sync.replaceUnavailable !== 'boolean') {
+        throw new ValidationError('Replication synchronous.replaceUnavailable must be true or false.');
+      }
+      const standbys = sync.number ?? 1;
+      if (sync.replaceUnavailable && spec.replication.mode === 'sync' && spec.instances < standbys + 2) {
+        throw new ValidationError(
+          `Replication synchronous.replaceUnavailable needs at least ${standbys + 2} instances ` +
+            `(a primary, synchronous.number standbys and a replica to take an unavailable standby's place).`,
+        );
+      }
+    }
     if (sync?.podFailureDomainKeys !== undefined && sync.nodeFailureDomainKeys !== undefined) {
       throw new ValidationError('Replication synchronous: set at most one of podFailureDomainKeys and nodeFailureDomainKeys.');
     }

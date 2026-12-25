@@ -671,6 +671,71 @@ describe.skipIf(!agentBin)('sync-standby (fb-agent)', () => {
     expect(r.result).toBe('detached unreachable');
     expect(r.log).toEqual(['primary HEADER', 'primary SYNC none']);
   });
+  // replace: the replaced standby is the primary's fake server (127.0.0.1, which answers STANDBY
+  // here; logged as "primary"), or 127.0.0.3, where nothing listens
+  it('replaces: the new standby caught up, the replaced one repositioned, SYNC without it, in one pause', async () => {
+    const r = await run(
+      'replace',
+      {
+        primary: { HEADER: 'OK 9', SYNC: 'OK', 'STANDBY off': 'OK' },
+        standby: { POSITION: 'OK 9 0 0', 'STANDBY on': 'OK' },
+      },
+      { REPLACING: '127.0.0.1', OTHERS: 'db-2.db-headless' },
+    );
+    expect(r.code).toBe(0);
+    expect(r.result).toBe('replaced');
+    expect(r.paused).toMatch(/^paused \d+s$/);
+    expect(r.log).toEqual([
+      'primary HEADER',
+      'standby POSITION',
+      'primary STANDBY off 9',
+      'primary SYNC db-2.db-headless,127.0.0.2',
+      'standby STANDBY on',
+    ]);
+    // one full shutdown, then online
+    expect(r.calls.filter((c) => c.includes('prp_shutdown_mode'))).toHaveLength(1);
+    expect(r.calls[r.calls.length - 1]).toContain('prp_online_mode prp_sm_normal');
+  });
+
+  it('replaces a standby that cannot be reached, for the operator to re-seed it', async () => {
+    const r = await run(
+      'replace',
+      { primary: { HEADER: 'OK 9', SYNC: 'OK' }, standby: { POSITION: 'OK 9 0 0', 'STANDBY on': 'OK' } },
+      { REPLACING: '127.0.0.3' },
+    );
+    expect(r.code).toBe(0);
+    expect(r.result).toBe('replaced unreachable');
+    expect(r.log).toEqual(['primary HEADER', 'standby POSITION', 'primary SYNC 127.0.0.2', 'standby STANDBY on']);
+  });
+
+  it('undoes a half-done replace: the replaced standby attached again, the new one repositioned', async () => {
+    const r = await run(
+      'replace',
+      {
+        primary: { HEADER: 'OK 9', SYNC: 'OK', 'STANDBY off': 'OK', 'STANDBY on': 'OK' },
+        standby: { POSITION: 'OK 9 0 0', 'STANDBY on': 'ERR no', 'STANDBY off': 'OK' },
+      },
+      { REPLACING: '127.0.0.1', OTHERS: 'db-2.db-headless' },
+    );
+    expect(r.code).not.toBe(0);
+    expect(r.log.slice(-4)).toEqual([
+      'standby STANDBY on',
+      'primary SYNC db-2.db-headless,127.0.0.1',
+      'standby STANDBY off 9',
+      'primary STANDBY on',
+    ]);
+    expect(r.result).toBe('failed clean');
+    expect(r.calls[r.calls.length - 1]).toContain('prp_online_mode prp_sm_normal');
+  });
+
+  it('refuses a replace without the standby it replaces, and REPLACING with another action', async () => {
+    const answers = { primary: { HEADER: 'OK 9' }, standby: {} };
+    const without = await run('replace', answers);
+    expect(without.code).not.toBe(0);
+    expect(without.out).toContain('REPLACING is set with ACTION replace, and only then');
+    expect(without.log).toEqual([]);
+    expect((await run('attach', answers, { REPLACING: '127.0.0.3' })).code).not.toBe(0);
+  });
 });
 
 describe.skipIf(!agentBin)('segment puller: primary contact', () => {

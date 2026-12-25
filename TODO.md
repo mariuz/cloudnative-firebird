@@ -86,7 +86,10 @@ Planned 2026-11-19, after the Rust agent (docs/rust-agent-roadmap.md) was done, 
   since v0.147.0 (the file's lock held during the write) prevents it, and since v0.153.0 the
   segment server explains it with this cause.
 - [ ] **Synchronous replication follow-ups** (one standby since v0.53.0, several since v0.61.0):
-  an "any N of M" quorum (Firebird waits for every `sync_replica`). Attaching and detaching
+  a commit-time "any N of M" quorum is not possible (Firebird's `Manager::flush` sends each change
+  to every `sync_replica` and fails the commit when one fails); since v0.202.0
+  `synchronous.replaceUnavailable` replaces a standby down for `standbyUnavailableSeconds` by
+  another replica in one pause, keeping N synchronous standbys out of the M. Attaching and detaching
   without the short write pause is not possible with Firebird 5 or 6: `sync_replica` is read
   only when the database is opened, after every attachment closed, and nothing reloads it
   (verified v0.85.0, [ISSUES.md](ISSUES.md) issue 9); the Job now reports the pause's length.

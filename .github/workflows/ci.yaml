@@ -117,7 +117,7 @@ jobs:
             npx vitest run tests/agent-conformance.test.ts tests/puller-conformance.test.ts tests/segment-server-front.test.ts tests/isolation-check.test.ts tests/segment-tls.test.ts tests/init-helpers-conformance.test.ts tests/lease-holder-conformance.test.ts tests/metrics-exporter-conformance.test.ts tests/jobs-conformance.test.ts tests/switchover.test.ts tests/sync-scripts.test.ts tests/replication-scripts.test.ts 2>&1 | tee /tmp/conformance.txt
           # none skipped: every test of these files runs the static binary, or the protocol and
           # files it shares with the operator (colour codes stripped: the runner's output has them)
-          sed 's/\x1b\[[0-9;]*m//g' /tmp/conformance.txt | grep -Eq 'Tests +155 passed \(155\)'
+          sed 's/\x1b\[[0-9;]*m//g' /tmp/conformance.txt | grep -Eq 'Tests +159 passed \(159\)'
 
       # the declarative databases beside the cluster database (docs/multi-database-replication.md):
       # "DB <file>" requests to a segment server with three archives, and one puller following all
@@ -4559,6 +4559,31 @@ jobs:
           [ "$(sql sync-2 'select count(*) from app where id = 103;' | awk '$1 ~ /^[0-9]+$/ { print $1 }')" = 1 ] \
             || { echo "row 103 is not on the new standby right after its commit"; exit 1; }
           echo "the synchronous standby moved out of the primary's zone"
+          # replacing an unavailable standby (synchronous.replaceUnavailable): the standby sync-2's
+          # database shut down (not ready; the primary's commits fail meanwhile), replaced after 20s by
+          # sync-0 in one pause of writes; sync-2 then continues from the journal
+          kubectl patch firebirdcluster sync --type merge \
+            -p '{"spec":{"replication":{"synchronous":{"podFailureDomainKeys":null,"rebalance":null,"replaceUnavailable":true,"standbyUnavailableSeconds":20}}}}'
+          fbsvc() { kubectl exec "$1" -c firebird -- fbsvcmgr localhost:service_mgr action_properties dbname $DB "${@:2}"; }
+          fbsvc sync-2 prp_shutdown_mode prp_sm_full prp_force_shutdown 0
+          timeout 600 bash -c 'until [ "$(kubectl get firebirdcluster sync -o jsonpath="{.status.synchronous.phase} {.status.synchronous.standbys[*]}")" = "Attached sync-0" ]; do sleep 5; done' \
+            || { kubectl get firebirdcluster sync -o jsonpath='{.status.synchronous}'; echo; kubectl logs job/sync-sync-standby || true; exit 1; }
+          kubectl get firebirdcluster sync -o jsonpath='{.status.synchronous}'; echo
+          [ -z "$(kubectl get firebirdcluster sync -o jsonpath='{.status.synchronous.replacing}')" ]
+          msgs=$(kubectl get events --field-selector involvedObject.name=sync -o jsonpath='{range .items[*]}{.reason} {.message}{"\n"}{end}')
+          grep -Eq '^SyncStandbyReplacing replacing sync-2, not ready for [0-9]+s, by sync-0 as a synchronous standby \(synchronous.replaceUnavailable\)' <<<"$msgs"
+          grep -Eq '^SyncStandbyReplaced sync-0 replaced sync-2 as a synchronous standby of sync-1; sync-2 continues from the journal \(writes paused [0-9]+s\)' <<<"$msgs"
+          sql sync-1 "insert into app values (104, 'replaced'); commit;" >/dev/null
+          [ "$(sql sync-0 'select count(*) from app where id = 104;' | awk '$1 ~ /^[0-9]+$/ { print $1 }')" = 1 ] \
+            || { echo "row 104 is not on the replacement standby right after its commit"; exit 1; }
+          fbsvc sync-2 prp_online_mode prp_sm_normal
+          caught=
+          for n in $(seq 1 60); do
+            [ "$(sql sync-2 'select count(*) from app where id = 104;' | awk '$1 ~ /^[0-9]+$/ { print $1 }')" = 1 ] && { caught=1; break; }
+            sleep 5
+          done
+          [ -n "$caught" ] || { echo "sync-2 did not continue from the journal"; kubectl logs sync-2 -c segment-puller --tail=30 || true; exit 1; }
+          echo "an unavailable synchronous standby was replaced in one step; it continued from the journal"
           kubectl delete firebirdcluster sync --wait=false
 
       - name: Verify Kubernetes events

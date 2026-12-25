@@ -500,6 +500,102 @@ describe('planSynchronous: several standbys (synchronous.number)', () => {
   });
 });
 
+describe('planSynchronous: replacing an unavailable standby (synchronous.replaceUnavailable)', () => {
+  const replacing = (over: object = {}) =>
+    makeCluster({ synchronous: { number: 2, replaceUnavailable: true, standbyUnavailableSeconds: 20, ...over } }, 4);
+  const both: SynchronousStatus = { standby: 'db-2', primary: 'db-0', standbys: ['db-1', 'db-2'], phase: 'Attached', time: ago(600) };
+  const pods = [pod('db-0'), pod('db-1', false), pod('db-2'), pod('db-3')];
+
+  it('replaces a standby not ready for standbyUnavailableSeconds by a ready replica, in one Job', () => {
+    const cluster = replacing();
+    // not yet: commits wait, as with required
+    expect(plan({ cluster, pods, status: { ...both, unavailable: { 'db-1': ago(10) } } }).kind).toBe('none');
+    const step = plan({ cluster, pods, status: { ...both, unavailable: { 'db-1': ago(25) } } });
+    expect(step).toMatchObject({
+      kind: 'start',
+      action: 'replace',
+      standby: 'db-3',
+      status: { phase: 'Attaching', standby: 'db-3', replacing: 'db-1', standbys: ['db-1', 'db-2'] },
+    });
+    expect(step.kind === 'start' && step.status.message).toBe(
+      'replacing db-1, not ready for 25s, by db-3 as a synchronous standby (synchronous.replaceUnavailable)',
+    );
+    const status = step.kind === 'start' ? step.status : both;
+    // the replaced standby is no longer attached; it continues from the journal, or is re-seeded
+    const replaced = plan({ cluster, pods, status, job: done('Complete'), jobOutcome: 'replaced\npaused 2s' });
+    expect(replaced).toMatchObject({ kind: 'finished', event: 'SyncStandbyReplaced', reseed: undefined, status: { phase: 'Attached', standby: 'db-3', standbys: ['db-2', 'db-3'] } });
+    expect(replaced.kind === 'finished' && replaced.status.replacing).toBeUndefined();
+    expect(replaced.kind === 'finished' && replaced.status.message).toBe(
+      'db-3 replaced db-1 as a synchronous standby of db-0; db-1 continues from the journal (writes paused 2s)',
+    );
+    expect(plan({ cluster, pods, status, job: done('Complete'), jobOutcome: 'replaced unreachable' })).toMatchObject({
+      kind: 'finished',
+      reseed: 'db-1',
+      status: { standbys: ['db-2', 'db-3'] },
+    });
+  });
+
+  it('keeps the replaced standby attached when the Job fails, re-seeding the replacement unless it failed clean', () => {
+    const cluster = replacing();
+    const status: SynchronousStatus = { ...both, standby: 'db-3', phase: 'Attaching', replacing: 'db-1', time: ago(5) };
+    const clean = plan({ cluster, pods, status, job: done('Failed'), jobOutcome: 'failed clean' });
+    expect(clean).toMatchObject({ kind: 'finished', reseed: undefined, status: { phase: 'Failed', standbys: ['db-1', 'db-2'] } });
+    expect(clean.kind === 'finished' && clean.status.message).toBe('replacing db-1 by db-3 failed (see the Job logs)');
+    expect(clean.kind === 'finished' && clean.status.replacing).toBeUndefined();
+    expect(plan({ cluster, pods, status, job: done('Failed'), jobOutcome: 'failed' })).toMatchObject({ kind: 'finished', reseed: 'db-3' });
+    // retried a minute later
+    const failed = clean.kind === 'finished' ? { ...clean.status, unavailable: { 'db-1': ago(60) } } : both;
+    expect(plan({ cluster, pods, status: failed }).kind).toBe('none');
+    expect(plan({ cluster, pods, status: failed, now: now + 61_000 })).toMatchObject({ kind: 'start', action: 'replace', standby: 'db-3' });
+  });
+
+  it('without a replica to take its place: required waits, preferred detaches', () => {
+    const noSpare = [pod('db-0'), pod('db-1', false), pod('db-2'), pod('db-3', true, '120')];
+    const status = { ...both, unavailable: { 'db-1': ago(25) } };
+    expect(plan({ cluster: replacing(), pods: noSpare, status }).kind).toBe('none');
+    expect(plan({ cluster: replacing({ dataDurability: 'preferred' }), pods: noSpare, status })).toMatchObject({ kind: 'start', action: 'detach', standby: 'db-1' });
+    // preferred with a replica: replaced rather than detached
+    expect(plan({ cluster: replacing({ dataDurability: 'preferred' }), pods, status })).toMatchObject({ kind: 'start', action: 'replace', standby: 'db-3' });
+    // off: required keeps waiting even with a replica
+    const off = makeCluster({ synchronous: { number: 2, standbyUnavailableSeconds: 20 } }, 4);
+    expect(plan({ cluster: off, pods, status }).kind).toBe('none');
+  });
+
+  it('detaches rather than replaces a standby for another reason, and replaces nothing while busy', () => {
+    const cluster = replacing();
+    const status = { ...both, unavailable: { 'db-1': ago(25) } };
+    expect(plan({ cluster, pods, status, fenced: ['db-1'] })).toMatchObject({ kind: 'start', action: 'detach', standby: 'db-1' });
+    expect(plan({ cluster, pods, status, busy: 'switchover in progress' })).toMatchObject({ kind: 'start', action: 'detach' });
+    expect(plan({ cluster, pods, status, attachBlocked: 'not yet' }).kind).toBe('none');
+  });
+
+  it("prefers a replacement outside the primary's failure domain", () => {
+    const cluster = replacing({ nodeFailureDomainKeys: ['topology.kubernetes.io/zone'] });
+    const five = [...pods, pod('db-4')];
+    const failureDomains = { 'db-0': 'a', 'db-1': 'b', 'db-2': 'b', 'db-3': 'a', 'db-4': 'c' };
+    const step = plan({ cluster: { ...cluster, spec: { ...cluster.spec, instances: 5 } }, pods: five, failureDomains, status: { ...both, unavailable: { 'db-1': ago(25) } } });
+    expect(step).toMatchObject({ kind: 'start', action: 'replace', standby: 'db-4', status: { replacing: 'db-1' } });
+    expect(step.kind === 'start' && step.status.message).toContain("(failure domain c; the primary's a)");
+  });
+
+  it('builds the Job with the standby it replaces, left out of the standbys that stay', () => {
+    const job = buildSyncStandbyJob(replacing(), 'replace', 'db-0', 'db-3', ['db-2'], 'db-1');
+    const env = Object.fromEntries(job.spec!.template.spec!.containers[0].env!.map((e) => [e.name, e.value]));
+    expect(env).toMatchObject({ ACTION: 'replace', STANDBY: 'db-3.db-headless', OTHERS: 'db-2.db-headless', REPLACING: 'db-1.db-headless' });
+    expect(job.metadata?.annotations?.['firebird.cloudnative-firebird.io/sync-replacing']).toBe('db-1');
+    expect(buildSyncStandbyJob(replacing(), 'attach', 'db-0', 'db-3').spec!.template.spec!.containers[0].env!.some((e) => e.name === 'REPLACING')).toBe(false);
+  });
+
+  it('validates replaceUnavailable: a replica beyond the standbys is needed', () => {
+    const spec = (sync: object, instances: number) => makeCluster({ synchronous: sync }, instances);
+    expect(() => validateClusterSpec(spec({ replaceUnavailable: true }, 3))).not.toThrow();
+    expect(() => validateClusterSpec(spec({ replaceUnavailable: true }, 2))).toThrow('needs at least 3 instances');
+    expect(() => validateClusterSpec(spec({ number: 2, replaceUnavailable: true }, 3))).toThrow('needs at least 4 instances');
+    expect(() => validateClusterSpec(spec({ number: 2, replaceUnavailable: false }, 3))).not.toThrow();
+    expect(() => validateClusterSpec(spec({ replaceUnavailable: 'yes' }, 3))).toThrow('must be true or false');
+  });
+});
+
 describe('planSynchronous on Firebird 4', () => {
   const reason = syncUnsupportedReason('4.0.7')!;
 

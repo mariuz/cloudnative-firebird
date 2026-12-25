@@ -1056,6 +1056,8 @@ pub fn sync_standby() -> Done {
     let timeout = seconds("TIMEOUT_SECONDS", 300);
     let result = or("RESULT_FILE", "/dev/termination-log");
     let others: Vec<String> = var("OTHERS").split(',').filter(|h| !h.is_empty()).map(str::to_string).collect();
+    // replace: the unavailable standby that STANDBY takes the place of, in the same pause
+    let replacing = var("REPLACING");
     // the SYNC argument: the standbys that stay attached, with or without this one
     let sync_list = |with: Option<&str>| {
         let hosts: Vec<&str> = others.iter().map(String::as_str).chain(with).collect();
@@ -1065,9 +1067,14 @@ pub fn sync_standby() -> Done {
             hosts.join(",")
         }
     };
-    if action != "attach" && action != "detach" {
-        return die("ACTION must be attach or detach\n");
+    if action != "attach" && action != "detach" && action != "replace" {
+        return die("ACTION must be attach, detach or replace\n");
     }
+    if (action == "replace") == replacing.is_empty() {
+        return die("REPLACING is set with ACTION replace, and only then\n");
+    }
+    // what the primary replicates to when an attach or a replace is undone: as before
+    let before_list = || sync_list((action == "replace").then_some(replacing.as_str()));
     let ok = |host: &str, line_text: &str| first(&request(host, line_text, 60)) == Some("OK");
     let mut paused: Option<u64> = None;
     let online = |paused_at: Option<u64>, paused: &mut Option<u64>| {
@@ -1115,6 +1122,8 @@ pub fn sync_standby() -> Done {
     }
 
     let mut standby_on: Option<u64> = None;
+    // replace: whether the replaced standby was reached and now applies the journal
+    let mut replaced_off = false;
     let outcome: Result<&str, Exit> = (|| {
         // 2. the final sequence, from the header page on disk through the segment server
         let reply = request(&primary, "HEADER", 60).ok_or_else(|| Exit::from(format!("cannot reach the segment server of {primary}\n")))?;
@@ -1152,15 +1161,30 @@ pub fn sync_standby() -> Done {
             position(first(&reply).unwrap_or("")).is_some_and(|(sequence, pending)| sequence >= last && pending == 0)
         })?;
         println!("{standby} has applied everything up to segment {last}");
+        if action == "replace" {
+            // the replaced standby continues from the journal, or is re-seeded if it cannot be reached
+            replaced_off = ok(&replacing, &format!("STANDBY off {last}"));
+        }
         if !ok(&primary, &format!("SYNC {}", sync_list(Some(&standby)))) {
             return die(format!("cannot turn synchronous replication on on {primary}\n"));
+        }
+        if action == "replace" {
+            println!("{replacing} replaced by {standby} on {primary} (from its next opening)");
         }
         println!("synchronous replication to {standby} on {primary} (from its next opening)");
         standby_on = Some(last);
         if !ok(&standby, "STANDBY on") {
             return die(format!("{standby} refused to become the synchronous standby\n"));
         }
-        Ok("attached")
+        if action != "replace" {
+            return Ok("attached");
+        }
+        if replaced_off {
+            println!("{replacing} continues from the journal after segment {last}");
+            return Ok("replaced");
+        }
+        println!("{replacing} cannot be reached: it has to be re-seeded");
+        Ok("replaced unreachable")
     })();
 
     match outcome {
@@ -1174,14 +1198,18 @@ pub fn sync_standby() -> Done {
             // back as it was: no synchronous standby; "failed clean" when the standby never
             // received a change synchronously
             let mut clean = true;
-            if action == "attach" {
-                if !ok(&primary, &format!("SYNC {}", sync_list(None))) {
+            if action != "detach" {
+                if !ok(&primary, &format!("SYNC {}", before_list())) {
                     clean = false;
                 }
                 if let Some(at) = standby_on {
                     if !ok(&standby, &format!("STANDBY off {at}")) {
                         clean = false;
                     }
+                }
+                // the replaced standby stays attached: it must not apply the journal
+                if replaced_off && !ok(&replacing, "STANDBY on") {
+                    clean = false;
                 }
             }
             online(paused_at, &mut paused);

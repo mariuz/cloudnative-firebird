@@ -609,6 +609,10 @@ describe('synchronous replication and failover, switchover, re-seeding', () => {
     // not the one being detached
     const p = await promotion([pod('db-0', 'u0', false), pod('db-1', 'u1', false), pod('db-2', 'u2')], { ...both, phase: 'Detaching' });
     expect(p?.target ?? '').not.toBe('db-2');
+    // nor one being replaced (synchronous.replaceUnavailable), back in time: its replacement may
+    // already have the commits it lacks
+    const replacing = { ...both, standby: 'db-3', phase: 'Attaching', replacing: 'db-1', time: new Date(Date.now() - 400_000).toISOString() };
+    expect(await promotion([pod('db-0', 'u0', false), pod('db-1', 'u1'), pod('db-2', 'u2')], replacing)).toMatchObject({ target: 'db-2' });
   });
 
   it('on Firebird 4 elects instead of promoting the standby (it may lack commits)', async () => {

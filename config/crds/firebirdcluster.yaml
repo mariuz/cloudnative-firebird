@@ -588,7 +588,9 @@ spec:
                             - required
                             - preferred
                         standbyUnavailableSeconds:
-                          description: dataDurability preferred, seconds before an unavailable standby is detached (default 30)
+                          description: >-
+                            Seconds before an unavailable standby is detached (dataDurability
+                            preferred) or replaced (replaceUnavailable); default 30
                           type: integer
                           minimum: 1
                         detachForUpdates:
@@ -605,6 +607,13 @@ spec:
                             it completes
                           type: integer
                           minimum: 1
+                        replaceUnavailable:
+                          description: >-
+                            Replace a standby that has not been ready for standbyUnavailableSeconds
+                            by a ready, caught-up replica in one pause of writes, so commits stay
+                            synchronous on number standbys (the nearest to an "any N of M" quorum:
+                            Firebird waits for every sync_replica). Default false.
+                          type: boolean
                     journalDirectory:
                       description: >
                         Base directory for replication files on each instance's volume; journal,
@@ -2023,6 +2032,11 @@ spec:
                     unavailableSince:
                       type: string
                     retryAfter:
+                      type: string
+                    replacing:
+                      description: >-
+                        phase Attaching: the unavailable standby that standby replaces
+                        (synchronous.replaceUnavailable)
                       type: string
                     rebalance:
                       description: A rebalance under way (synchronous.rebalance)

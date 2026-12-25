@@ -4,7 +4,7 @@ Inspired by [cloudnative-pg](https://github.com/cloudnative-pg/cloudnative-pg), 
 
 This document outlines the feature roadmap for upcoming releases, categorized by core operational domain.
 
-> **Status note (v0.201.0):** every item below is done; open work is in [TODO.md](TODO.md).
+> **Status note (v0.202.0):** every item below is done; open work is in [TODO.md](TODO.md).
 > Journal replication (still experimental, see TODO.md) works against the official
 > `firebirdsql/firebird` image (Firebird 4, 5 and the 6 snapshot). It covers replica re-seeding,
 > lag metrics, planned switchover, automatic failover with a primary Lease, and rolling updates with
@@ -49,7 +49,7 @@ This document outlines the feature roadmap for upcoming releases, categorized by
   - Replicas behind it and the old primary (when it returns) are re-seeded. Asynchronous replication: unshipped transactions are lost. A fenced primary is never failed over.
 - [x] **Firebird 4.0+ Journal-Based Replication Management & PITR Archiving** *(v0.5.0, working since v0.9.0)*
   - Dynamic journal file sync, status tracking, and continuous archiving to S3.
-  - Synchronous replication (`mode: sync`) with one synchronous standby since v0.53.0, several (`synchronous.number`) since v0.61.0; Firebird waits for every listed standby, so there is no "any N of M" quorum.
+  - Synchronous replication (`mode: sync`) with one synchronous standby since v0.53.0, several (`synchronous.number`) since v0.61.0; Firebird waits for every listed standby, so there is no commit-time "any N of M" quorum; an unavailable standby is replaced by another replica since v0.202.0 (`replaceUnavailable`).
 - [x] **Smart Read-Only Traffic Routing** *(v0.6.0)*
   - Pod readiness and replication lag-aware endpoint management for read replicas.
   - Role-labelled pods: the rw Service targets the primary (leader Lease holder), the `-replica` Service targets eligible replicas.
@@ -203,6 +203,11 @@ This document outlines the feature roadmap for upcoming releases, categorized by
     - the init script's and the in-place promotion's order;
     - the controller: a diverged replica and a diverged declarative database re-seeded with the event, status and metrics, and an annotated one left alone.
   - The kind CI checks the failover's timeline (the root, then the promoted pod's) and that the replicas take it. A replica whose history is set to another lineage stops, and is re-seeded with the event and counter. It then follows the primary on its timeline.
+- [x] **Replacing an unavailable synchronous standby: "any N of M"** *(v0.202.0; CloudNativePG `synchronous.method: any`)*
+  - A commit-time quorum is not possible with Firebird: `Manager::flush` (`src/jrd/replication/Manager.cpp`) sends each change to every `sync_replica` in turn and fails the commit when one of them fails, and no `replication.conf` setting changes that. `synchronous.replaceUnavailable: true` gives the availability side of it instead: `number` standbys (the N) are kept out of all the other replicas (the M). A standby that has not been ready for `standbyUnavailableSeconds` is replaced by the replica that would be chosen now (ready, caught up, outside the primary's failure domain first) in one sync-standby Job, one write pause, so commits stay synchronous on N standbys. Until then commits fail, as in `required` mode; with no replica to take its place, `required` keeps waiting and `preferred` detaches it, as before. Another reason to detach a standby (fencing, re-seed, scale-down, switchover) still detaches it.
+  - `fb-agent sync-standby` gains `ACTION=replace` with `REPLACING`: with the primary in full shutdown, the replacement applies the primary's last segment, the replaced standby's control file is moved to that segment (`STANDBY off`; it continues from the journal, or is re-seeded when it cannot be reached), and `SYNC` swaps the one for the other. A failure puts the replaced standby back in the list (`STANDBY on` if it had been turned off) and repositions the replacement.
+  - `status.synchronous.replacing` names the standby being replaced; `SyncStandbyReplacing` and `SyncStandbyReplaced` events. A failover during the replacement does not promote the standby being replaced: its replacement may already hold commits it lacks. The webhook asks for at least `number + 2` instances.
+  - Tests: the planner (the limit, the replacement and its outcomes, a failed Job retried a minute later, `required` waiting and `preferred` detaching without a replica, other detach reasons, failure domains), the Job's environment, the validation, the failover's exclusion, and the agent's Job against fake segment servers (replaced, unreachable, undone, refused). The kind CI shuts a standby's database down, sees it replaced in one pause, a commit applied on the replacement at once, and the old standby catch up from the journal once its database is back online.
 - [x] **Rebalancing synchronous standbys** *(v0.200.0)*
   - `replication.synchronous.rebalance: { schedule, windowMinutes }` (with `podFailureDomainKeys` or `nodeFailureDomainKeys`): a window opens at each time of the cron schedule and lasts `windowMinutes` (default 60). In a window, an attached standby in the primary's failure domain, or in none, is replaced by the replica the usual choice picks now when that one is in another failure domain.
   - The replacement is attached first, then the old standby detached as the excess, so every commit stays synchronous throughout; writes pause twice. One standby at a time, the highest ordinal first; `status.synchronous.rebalance` names the move under way, which completes even after the window closes, and is dropped once it is over or when the replacement could not be attached (retried a minute later). Nothing moves during a rolling update, a switchover or failover.
