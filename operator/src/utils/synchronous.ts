@@ -84,7 +84,7 @@ export const SYNC_RETRY_SECONDS = 60;
 /** A replica is attached only when its measured lag is at most this (the primary is shut down meanwhile) */
 export const SYNC_ATTACH_MAX_LAG_SECONDS = 30;
 
-export type SyncAction = 'attach' | 'detach';
+export type SyncAction = 'attach' | 'detach' | 'replace';
 
 export function syncStandbyJobName(cluster: FirebirdCluster): string {
   return `${cluster.metadata.name}-sync-standby`;
@@ -101,6 +101,7 @@ export function buildSyncStandbyJob(
   primary: string,
   standby: string,
   others: string[] = [],
+  replacing?: string,
 ): V1Job {
   const { name, namespace = 'default', uid } = cluster.metadata;
   const labels = { ...clusterLabels(name), 'app.kubernetes.io/component': 'sync-standby' };
@@ -111,7 +112,11 @@ export function buildSyncStandbyJob(
       name: syncStandbyJobName(cluster),
       namespace,
       labels,
-      annotations: { [`${API_GROUP}/sync-action`]: action, [`${API_GROUP}/sync-standby`]: standby },
+      annotations: {
+        [`${API_GROUP}/sync-action`]: action,
+        [`${API_GROUP}/sync-standby`]: standby,
+        ...(replacing ? { [`${API_GROUP}/sync-replacing`]: replacing } : {}),
+      },
       ownerReferences: [
         { apiVersion: `${API_GROUP}/v1`, kind: 'FirebirdCluster', name, uid: uid ?? '', controller: true, blockOwnerDeletion: true },
       ],
@@ -136,6 +141,8 @@ export function buildSyncStandbyJob(
                 { name: 'STANDBY', value: instanceHost(cluster, standby) },
                 // the standbys that stay attached
                 { name: 'OTHERS', value: others.map((pod) => instanceHost(cluster, pod)).join(',') },
+                // replace: the unavailable standby detached in the same pause
+                ...(replacing ? [{ name: 'REPLACING', value: instanceHost(cluster, replacing) }] : []),
                 { name: 'DATABASE_PATH', value: `${FIREBIRD_DATA_DIR}/${databaseName(cluster)}` },
                 { name: 'SEGMENT_PORT', value: String(SEGMENT_PORT) },
                 { name: 'TIMEOUT_SECONDS', value: '120' },
@@ -209,12 +216,20 @@ const withoutRebalanceOf = (status: SynchronousStatus, standby: string): Synchro
   return copy;
 };
 
+/** The status without the standby an attach replaced (synchronous.replaceUnavailable) */
+const withoutReplacing = (status: SynchronousStatus): SynchronousStatus => {
+  if (status.replacing === undefined) return status;
+  const copy = { ...status };
+  delete copy.replacing;
+  return copy;
+};
+
 const conditionTrue = (job: V1Job, type: string) =>
   (job.status?.conditions ?? []).some((c) => c.type === type && c.status === 'True');
 
 /** Why the attached standby must be detached, if it must; unavailableSince: since when it has not been ready */
 export function detachReason(input: SyncPlanInput, standby: string, unavailableSince?: string): string | undefined {
-  const { cluster, now } = input;
+  const { cluster } = input;
   if (!synchronousMode(cluster)) return 'synchronous replication is off';
   if (input.unsupported) return input.unsupported;
   const ordinal = Number(standby.slice(cluster.metadata.name.length + 1));
@@ -225,12 +240,20 @@ export function detachReason(input: SyncPlanInput, standby: string, unavailableS
   if (standby === input.rollingTarget && handoverForUpdate(input)) {
     return `${standby} is restarted by the rolling update`;
   }
-  if (cluster.spec.replication?.synchronous?.dataDurability === 'preferred' && unavailableSince) {
-    const limit = (cluster.spec.replication.synchronous.standbyUnavailableSeconds ?? DEFAULT_STANDBY_UNAVAILABLE_SECONDS) * 1000;
-    const down = now - Date.parse(unavailableSince);
-    if (down >= limit) return `${standby} has not been ready for ${Math.round(down / 1000)}s (dataDurability preferred)`;
+  if (cluster.spec.replication?.synchronous?.dataDurability === 'preferred') {
+    const down = unavailableBeyondLimit(input, unavailableSince);
+    if (down !== undefined) return `${standby} has not been ready for ${down}s (dataDurability preferred)`;
   }
   return undefined;
+}
+
+/** How many seconds a standby has not been ready, once that is standbyUnavailableSeconds or more */
+export function unavailableBeyondLimit(input: SyncPlanInput, unavailableSince?: string): number | undefined {
+  if (!unavailableSince) return undefined;
+  const synchronous = input.cluster.spec.replication?.synchronous;
+  const limit = (synchronous?.standbyUnavailableSeconds ?? DEFAULT_STANDBY_UNAVAILABLE_SECONDS) * 1000;
+  const down = input.now - Date.parse(unavailableSince);
+  return down >= limit ? Math.round(down / 1000) : undefined;
 }
 
 /**
@@ -363,7 +386,7 @@ export function planSynchronous(input: SyncPlanInput): SyncStep {
     if (!job) {
       return {
         kind: 'finished',
-        status: { ...status, standbys: before, phase: 'Failed', message: `the sync-standby Job disappeared`, time: at },
+        status: { ...withoutReplacing(status), standbys: before, phase: 'Failed', message: `the sync-standby Job disappeared`, time: at },
         event: 'SyncStandbyFailed',
       };
     }
@@ -385,15 +408,18 @@ export function planSynchronous(input: SyncPlanInput): SyncStep {
     if (conditionTrue(job, 'Failed')) {
       // an attach that may have stopped the standby's journal shipping, or left it with
       // synchronous changes beyond its position, is not undone: the standby is re-seeded
+      // (a replace that failed leaves the replaced standby attached, as it was)
       const reseed = status.phase === 'Attaching' && parseJobOutcome(input.jobOutcome).outcome !== 'failed clean';
+      const what = status.replacing
+        ? `replacing ${status.replacing} by ${status.standby}`
+        : `${status.phase === 'Attaching' ? 'attaching' : 'detaching'} ${status.standby}`;
       return {
         kind: 'finished',
         status: {
-          ...withoutRebalanceOf(status, status.standby),
+          ...withoutReplacing(withoutRebalanceOf(status, status.standby)),
           standbys: without(status.standby),
           phase: 'Failed',
-          message: `${status.phase === 'Attaching' ? 'attaching' : 'detaching'} ${status.standby} failed (see the Job logs)` +
-            (reseed ? `; ${status.standby} is re-seeded` : ''),
+          message: `${what} failed (see the Job logs)` + (reseed ? `; ${status.standby} is re-seeded` : ''),
           time: at,
         },
         reseed: reseed ? status.standby : undefined,
@@ -413,6 +439,23 @@ export function planSynchronous(input: SyncPlanInput): SyncStep {
           time: at,
         },
         event: 'SyncStandbyAttached',
+      };
+    }
+    if (status.phase === 'Attaching' && status.replacing && outcome.startsWith('replaced')) {
+      const replaced = status.replacing;
+      const unreachable = outcome === 'replaced unreachable';
+      return {
+        kind: 'finished',
+        status: {
+          ...withoutReplacing(withoutRebalanceOf(withoutRetry(status), replaced)),
+          standbys: [...before.filter((s) => s !== replaced && s !== status.standby), status.standby],
+          phase: 'Attached',
+          message: `${status.standby} replaced ${replaced} as a synchronous standby of ${status.primary}; ` +
+            (unreachable ? `${replaced} could not be reached: it is re-seeded` : `${replaced} continues from the journal`) + paused,
+          time: at,
+        },
+        reseed: unreachable ? replaced : undefined,
+        event: 'SyncStandbyReplaced',
       };
     }
     if (status.phase === 'Detaching' && outcome.startsWith('detached')) {
@@ -435,7 +478,7 @@ export function planSynchronous(input: SyncPlanInput): SyncStep {
     }
     return {
       kind: 'finished',
-      status: { ...status, standbys: without(status.standby), phase: 'Failed', message: `unexpected sync-standby Job outcome: ${outcome || 'none'}`, time: at },
+      status: { ...withoutReplacing(status), standbys: without(status.standby), phase: 'Failed', message: `unexpected sync-standby Job outcome: ${outcome || 'none'}`, time: at },
       event: 'SyncStandbyFailed',
     };
   }
@@ -472,6 +515,8 @@ export function planSynchronous(input: SyncPlanInput): SyncStep {
     const excessReason = rebalance && excess === rebalance.replacing
       ? `replaced by ${rebalance.by} in failure domain ${input.failureDomains?.[rebalance.by] ?? 'unknown'} (synchronous.rebalance)`
       : `more synchronous standbys than synchronous.number (${synchronousNumber(cluster)})`;
+    const replace = excess || retrying ? undefined : replacement(input, kept, attached, unavailable);
+    if (replace) return replace;
     for (const standby of excess ? [excess, ...attached.filter((s) => s !== excess)] : attached) {
       const reason = standby === excess && !detachReason(input, standby, unavailable[standby])
         ? excessReason
@@ -546,6 +591,47 @@ export function planSynchronous(input: SyncPlanInput): SyncStep {
     action: 'attach',
     standby,
     status: { standby, primary: primaryPod, standbys: [], phase: 'Attaching', message: `attaching ${standby} as a synchronous standby${failureDomainNote(input, standby)}`, time: at },
+  };
+}
+
+/**
+ * synchronous.replaceUnavailable: the step replacing an attached standby that has not been ready
+ * for standbyUnavailableSeconds by a ready, caught-up replica, in one Job (the lowest ordinal
+ * first); undefined when none is to be replaced or no replica can take its place
+ */
+function replacement(
+  input: SyncPlanInput,
+  kept: SynchronousStatus,
+  attached: string[],
+  unavailable: Record<string, string>,
+): SyncStep | undefined {
+  const { cluster, primaryPod, now } = input;
+  if (!cluster.spec.replication?.synchronous?.replaceUnavailable || !synchronousMode(cluster)) return undefined;
+  if (input.unsupported || input.attachBlocked || input.busy || input.fenced.includes(primaryPod)) return undefined;
+  if (kept.phase === 'Failed' && now - Date.parse(kept.time) < SYNC_RETRY_SECONDS * 1000) return undefined;
+  const down = [...attached]
+    .sort((a, b) => ordinalOf(cluster, a) - ordinalOf(cluster, b))
+    // detached instead when there is another reason (fenced, removed, re-seeded, a switchover)
+    .filter((pod) => !detachReason(input, pod))
+    .map((pod) => ({ pod, seconds: unavailableBeyondLimit(input, unavailable[pod]) }))
+    .find((d) => d.seconds !== undefined);
+  if (!down) return undefined;
+  const by = chooseStandby(input, attached);
+  if (!by) return undefined;
+  const at = new Date(now).toISOString();
+  return {
+    kind: 'start',
+    action: 'replace',
+    standby: by,
+    status: {
+      ...withoutRetry(kept),
+      standby: by,
+      phase: 'Attaching',
+      replacing: down.pod,
+      message: `replacing ${down.pod}, not ready for ${down.seconds}s, by ${by} as a synchronous standby` +
+        `${failureDomainNote(input, by)} (synchronous.replaceUnavailable)`,
+      time: at,
+    },
   };
 }
 

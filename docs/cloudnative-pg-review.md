@@ -61,7 +61,7 @@ Already covered or not applicable (the field, and where it lives here):
 |---|---|
 | `imageName`, `imageCatalogRef`, `imagePullSecrets`, `schedulerName`, `priorityClassName`, `instances`, `storage`, `resources`, `affinity`, `nodeMaintenanceWindow`, `primaryUpdateStrategy`, `primaryUpdateMethod`, `ephemeralVolumesSizeLimit`, `inheritedMetadata`, `serviceAccountName`, `superuserSecret`, `probes`, `backup`, `bootstrap`, `replica`, `monitoring.customQueries*`, `monitoring.enablePodMonitor`, `managed.services`, `primaryLease` | Same names (`affinity` as `affinity`, `podAntiAffinity`, `topologySpreadConstraints`, `nodeSelector`, `tolerations`; `primaryLease` under `replication.failover`) |
 | `postgresql` (parameters, `pg_hba`, `pg_ident`, `shared_preload_libraries`, `ldap`, `syncReplicaElectionConstraint`, `synchronous`) | `config.settings` (firebird.conf), `replication.synchronous`; no `pg_hba`: client access is restricted by the NetworkPolicy |
-| `minSyncReplicas`, `maxSyncReplicas` | `replication.synchronous` (one or several standbys, no "any N of M" quorum: Firebird waits for every `sync_replica`) |
+| `minSyncReplicas`, `maxSyncReplicas` | `replication.synchronous` (one or several standbys; Firebird waits for every `sync_replica`, so no commit-time "any N of M" quorum: since v0.202.0 `replaceUnavailable` replaces a standby down for `standbyUnavailableSeconds` by another replica in one pause, keeping N synchronous standbys out of the M replicas) |
 | `logLevel` | The operator's `LOG_LEVEL`; the instances log through Firebird's own `firebird.log` |
 | `enableSuperuserAccess` | n/a: SYSDBA always exists in Firebird; its Secret is `superuserSecret` |
 | `certificates` (server and client TLS Secrets) | n/a: Firebird has no TLS of its own; WireCrypt encrypts the wire protocol (`tls.enabled` makes it required), and segment shipping runs over segment TLS |
@@ -208,8 +208,11 @@ operator's code:
 - `search_path` pinning (CVE-2026-55769), SCRAM password encoding (CVE-2026-55765), TLS client
   certificates for roles, `pg_hba` pod selectors: PostgreSQL-specific. Firebird client access is
   restricted by the generated NetworkPolicy.
-- Quorum-based failover (1.28): synchronous replication attaches one standby (v0.53.0), which a
-  failover promotes without loss; a quorum of several standbys is not implemented.
+- Quorum-based failover (1.28): synchronous replication attaches one standby (v0.53.0) or several
+  (v0.61.0), each with every committed transaction, which a failover promotes without loss; a
+  commit-time quorum of several standbys is not possible with Firebird, which waits for every
+  `sync_replica`. `synchronous.replaceUnavailable` (v0.202.0) replaces an unavailable standby by
+  another replica in one pause instead.
 - Barman Cloud plugin migration: backups here run as Jobs, their transfers through the agent's
   `fb-agent objects` (the `aws` CLI was removed in v0.193.0), so the transport is already outside
   the operator image.

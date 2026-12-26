@@ -145,7 +145,7 @@ and the operator Deployment pinned to the release's image. One apply installs or
 # the latest release
 kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/latest/download/cloudnative-firebird.yaml
 # a release by version
-kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/download/v0.201.0/cloudnative-firebird-0.201.0.yaml
+kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/download/v0.202.0/cloudnative-firebird-0.202.0.yaml
 ```
 
 The manifest is built by `hack/release/bundle.sh` from `config/crds` and `config/deploy` (the
@@ -163,7 +163,7 @@ optional PodMonitor (`charts/cloudnative-firebird/values.yaml`). It is pushed to
 
 ```bash
 helm install cloudnative-firebird oci://ghcr.io/mariuz/charts/cloudnative-firebird \
-  --version 0.201.0 -n cloudnative-firebird-system --create-namespace
+  --version 0.202.0 -n cloudnative-firebird-system --create-namespace
 # from a checkout
 helm install cloudnative-firebird charts/cloudnative-firebird -n cloudnative-firebird-system --create-namespace
 ```
@@ -240,7 +240,7 @@ push to `main`:
 
 | Tag | What it is |
 |-----|------------|
-| `<version>` (e.g. `0.201.0`) | A release: the operator's version (`kubectl firebird version`, `PLUGIN_VERSION` in `operator/src/plugin/cli.ts`), published once, when the version first reaches `main`, together with the git tag `v<version>` and the GitHub Release carrying the install manifest. `config/deploy/deployment.yaml` pins it, so a checkout of a release deploys that release; `hack/release/version.sh` checks both agree (also a unit test), and that ROADMAP.md has an entry marked with the version: the GitHub Release's notes are that entry (`hack/release/notes.sh`), the image with its digest and the install commands (since v0.129.0). |
+| `<version>` (e.g. `0.202.0`) | A release: the operator's version (`kubectl firebird version`, `PLUGIN_VERSION` in `operator/src/plugin/cli.ts`), published once, when the version first reaches `main`, together with the git tag `v<version>` and the GitHub Release carrying the install manifest. `config/deploy/deployment.yaml` pins it, so a checkout of a release deploys that release; `hack/release/version.sh` checks both agree (also a unit test), and that ROADMAP.md has an entry marked with the version: the GitHub Release's notes are that entry (`hack/release/notes.sh`), the image with its digest and the install commands (since v0.129.0). |
 | `latest` | The current `main`, published on every push that passed CI. |
 | `sha-<commit>` | The build of one commit of `main`. |
 
@@ -1330,7 +1330,8 @@ spec:
     mode: sync
     synchronous:
       dataDurability: required      # default; or preferred
-      standbyUnavailableSeconds: 30 # preferred only
+      standbyUnavailableSeconds: 30 # preferred, or replaceUnavailable
+      replaceUnavailable: false     # replace a standby down that long by another replica
       detachForUpdates: false       # required only: see Rolling updates below
       number: 1                     # synchronous standbys (default 1, at most instances - 1)
       nodeFailureDomainKeys:        # standbys outside the primary's zone when possible
@@ -1387,6 +1388,27 @@ the window closes. Nothing moves during a rolling update, a switchover or failov
 after a failed attach. It needs `podFailureDomainKeys` or `nodeFailureDomainKeys` (CRD rule and
 webhook).
 
+**Replacing an unavailable standby** (since v0.202.0, `synchronous.replaceUnavailable`). This is
+the nearest Firebird comes to CloudNativePG's "any N of M" quorum (`method: any`). A real quorum, a
+commit that completes once any N of the M standbys applied it, is not possible: Firebird sends each
+change to every `sync_replica` in turn and fails the commit when one of them fails
+(`Manager::flush` in `src/jrd/replication/Manager.cpp`, the same in Firebird 5, 6 and `master`), and
+nothing in `replication.conf` changes that. With `replaceUnavailable: true` the operator keeps
+`number` standbys (the N) from all the other replicas (the M) instead: a standby that has not been
+ready for `standbyUnavailableSeconds` (default 30) is replaced by the replica that would be chosen
+now (ready, caught up, outside the primary's failure domain first) in one sync-standby Job, a single
+write pause: the replacement applies the primary's last segment, the old standby's control file is
+moved to that segment (it continues from the journal once back, or is re-seeded if it cannot be
+reached), and the primary's `sync_replica` list swaps the one for the other. Commits stay
+synchronous on `number` standbys throughout; the difference from a quorum is the wait before the
+replacement, during which commits fail as in `required` mode. `status.synchronous.replacing` names
+the standby being replaced, with the `SyncStandbyReplacing` and `SyncStandbyReplaced` events
+(`db-3 replaced db-1 as a synchronous standby of db-0; db-1 continues from the journal (writes
+paused 2s)`). A failover meanwhile does not promote the standby being replaced. With no replica to
+take its place, `required` keeps waiting and `preferred` detaches it, as without the setting. A
+standby to be detached for another reason (fencing, re-seed, scale-down, a switchover) is detached
+as before. It needs a replica beyond the standbys: at least `number + 2` instances (webhook).
+
 - **Attaching** (a sync-standby Job, as soon as a replica is ready and has caught up, lowest
   ordinal first): the primary is put into full shutdown for a moment, the replica applies the
   primary's last journal segment, stops applying the journal (it would otherwise apply every
@@ -1409,7 +1431,8 @@ webhook).
 - **dataDurability**: `required` keeps it that way while the standby is down (no write commits
   without it, CloudNativePG's `required`). `preferred` detaches a standby that has not been ready
   for `standbyUnavailableSeconds`; writes then continue asynchronously until a standby is attached
-  again.
+  again. With `replaceUnavailable`, either mode replaces such a standby by another replica instead
+  when one is ready (above).
 - **Detaching** (a sync-standby Job, again with a short write pause): before a planned switchover
   (the switchover waits for it), a re-seed or fencing of the standby, when it is removed by scaling
   down, when `mode` goes back to `async`, and in `preferred` mode as above. The standby's replica
@@ -2685,7 +2708,7 @@ The operator records Kubernetes events on its resources (CloudNativePG 1.29 / 1.
 
 | Resource | Reasons |
 |---|---|
-| `FirebirdCluster` | `ImageCatalogChanged`, `ImageCatalogUnresolved` (warning); `ManagedServiceConflict` (warning); `SwitchoverStarted`, `SwitchoverPromoting`, `SwitchoverCompleted`, `SwitchoverFailed` (warning); `PrimaryNotReady`, `FailoverStarted`, `FailingOver`, `FailoverFailed` (warnings), `FailoverCancelled`, `FailoverCompleted`, `PrimaryRejoined`, `PrimaryLeaseHeld`, `PrimaryLeaseDefaulted`, `PodAntiAffinityDefaulted`, `PrimaryLeaseMigrationStarted`, `PrimaryLeaseMigrated`, `PrimaryLeaseMigrationSkipped`; `SyncStandbyAttaching`, `SyncStandbyAttached`, `SyncStandbyDetaching`, `SyncStandbyDetached`, `SyncStandbyFailed` (warning); `TLSCertificateIgnored` (warning); `InstanceFenced`, `InstanceUnfenced`, `FencingFailed` (warning); `ReseedStarted`, `ReseedCompleted`; `RollingUpdate`, `RollingUpdateCompleted`; `ReplicaLagging`, `JournalBehindReplicas`, `ReplicaDiverged`, `PromotionHeaderRetried` (warnings); `VolumeResizing`, `VolumeResizeFailed` (warning); `ReplicaClusterRepositioning`, `ReplicaClusterFollowFailed` (warning), `ReplicaClusterPromoting`, `ReplicaClusterPromoted`; `ImageCheckStarted`, `ImageChecked`, `ImageRefused` (warning); `MajorUpgradeStarted`, `MajorUpgradeConverting`, `MajorUpgradeStarting`, `MajorUpgradeCompleted`, `MajorUpgradeFailed` (warning), `MajorUpgradeAbandoned`; `ReconcileFailed` (warning) |
+| `FirebirdCluster` | `ImageCatalogChanged`, `ImageCatalogUnresolved` (warning); `ManagedServiceConflict` (warning); `SwitchoverStarted`, `SwitchoverPromoting`, `SwitchoverCompleted`, `SwitchoverFailed` (warning); `PrimaryNotReady`, `FailoverStarted`, `FailingOver`, `FailoverFailed` (warnings), `FailoverCancelled`, `FailoverCompleted`, `PrimaryRejoined`, `PrimaryLeaseHeld`, `PrimaryLeaseDefaulted`, `PodAntiAffinityDefaulted`, `PrimaryLeaseMigrationStarted`, `PrimaryLeaseMigrated`, `PrimaryLeaseMigrationSkipped`; `SyncStandbyAttaching`, `SyncStandbyAttached`, `SyncStandbyDetaching`, `SyncStandbyDetached`, `SyncStandbyReplacing`, `SyncStandbyReplaced`, `SyncStandbyFailed` (warning); `TLSCertificateIgnored` (warning); `InstanceFenced`, `InstanceUnfenced`, `FencingFailed` (warning); `ReseedStarted`, `ReseedCompleted`; `RollingUpdate`, `RollingUpdateCompleted`; `ReplicaLagging`, `JournalBehindReplicas`, `ReplicaDiverged`, `PromotionHeaderRetried` (warnings); `VolumeResizing`, `VolumeResizeFailed` (warning); `ReplicaClusterRepositioning`, `ReplicaClusterFollowFailed` (warning), `ReplicaClusterPromoting`, `ReplicaClusterPromoted`; `ImageCheckStarted`, `ImageChecked`, `ImageRefused` (warning); `MajorUpgradeStarted`, `MajorUpgradeConverting`, `MajorUpgradeStarting`, `MajorUpgradeCompleted`, `MajorUpgradeFailed` (warning), `MajorUpgradeAbandoned`; `ReconcileFailed` (warning) |
 | `FirebirdBackup` | `BackupStarted`, `BackupCompleted`, `BackupFailed` (warning) |
 | `FirebirdScheduledBackup` | `ScheduleSuspended`, `ScheduleResumed`; `RestoreDrillStarted`, `RestoreDrillSucceeded`, `RestoreDrillFailed` (warning) |
 | `FirebirdRestore` | `RestoreStarted`, `RestoreCompleted`, `RestoreFailed` (warning) |
