@@ -949,6 +949,11 @@ export interface FirebirdClusterStatus {
   /** Since when the primary pod has not been ready (automatic failover) */
   primaryNotReadySince?: string;
   /**
+   * Since when an automatic failover has been held for a synchronous standby to be ready
+   * (synchronous.failoverQuorum)
+   */
+  failoverHeldSince?: string;
+  /**
    * Highest journal segment sequence the journal archive Job listed for upload
    * (journalArchiveS3): a promoted replica's journal continues after it
    */
@@ -1018,6 +1023,15 @@ export interface SynchronousReplicationConfiguration {
    * this. Default false.
    */
   replaceUnavailable?: boolean;
+  /**
+   * Quorum-based failover (since v0.203.0, CloudNativePG's failoverQuorum): an automatic failover
+   * promotes only an attached synchronous standby, which has every committed transaction. When the
+   * primary fails while none of them is ready, the failover is held (a FailoverHeld event and
+   * status.failoverHeldSince) until one is ready or the primary recovers, instead of electing the
+   * most advanced asynchronous replica, which may lack the last commits. Turn it off to let a held
+   * failover elect a replica anyway. Default false.
+   */
+  failoverQuorum?: boolean;
   /**
    * Failure-domain-aware standbys (since v0.198.0, CloudNativePG 1.31): labels of the instance pods
    * (e.g. a zone label of your own) whose values make a failure domain. A standby is chosen in

@@ -171,6 +171,9 @@ export function validateClusterSpec(cluster: FirebirdCluster): void {
         );
       }
     }
+    if (sync?.failoverQuorum !== undefined && typeof sync.failoverQuorum !== 'boolean') {
+      throw new ValidationError('Replication synchronous.failoverQuorum must be true or false.');
+    }
     if (sync?.podFailureDomainKeys !== undefined && sync.nodeFailureDomainKeys !== undefined) {
       throw new ValidationError('Replication synchronous: set at most one of podFailureDomainKeys and nodeFailureDomainKeys.');
     }

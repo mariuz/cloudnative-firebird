@@ -78,6 +78,8 @@ export const EventReason = {
   SyncStandbyReplacing: 'SyncStandbyReplacing',
   SyncStandbyReplaced: 'SyncStandbyReplaced',
   FailoverCancelled: 'FailoverCancelled',
+  FailoverHeld: 'FailoverHeld',
+  FailoverReleased: 'FailoverReleased',
   FailingOver: 'FailingOver',
   FailoverCompleted: 'FailoverCompleted',
   FailoverFailed: 'FailoverFailed',

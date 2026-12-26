@@ -145,7 +145,7 @@ and the operator Deployment pinned to the release's image. One apply installs or
 # the latest release
 kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/latest/download/cloudnative-firebird.yaml
 # a release by version
-kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/download/v0.202.0/cloudnative-firebird-0.202.0.yaml
+kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/download/v0.203.0/cloudnative-firebird-0.203.0.yaml
 ```
 
 The manifest is built by `hack/release/bundle.sh` from `config/crds` and `config/deploy` (the
@@ -163,7 +163,7 @@ optional PodMonitor (`charts/cloudnative-firebird/values.yaml`). It is pushed to
 
 ```bash
 helm install cloudnative-firebird oci://ghcr.io/mariuz/charts/cloudnative-firebird \
-  --version 0.202.0 -n cloudnative-firebird-system --create-namespace
+  --version 0.203.0 -n cloudnative-firebird-system --create-namespace
 # from a checkout
 helm install cloudnative-firebird charts/cloudnative-firebird -n cloudnative-firebird-system --create-namespace
 ```
@@ -240,7 +240,7 @@ push to `main`:
 
 | Tag | What it is |
 |-----|------------|
-| `<version>` (e.g. `0.202.0`) | A release: the operator's version (`kubectl firebird version`, `PLUGIN_VERSION` in `operator/src/plugin/cli.ts`), published once, when the version first reaches `main`, together with the git tag `v<version>` and the GitHub Release carrying the install manifest. `config/deploy/deployment.yaml` pins it, so a checkout of a release deploys that release; `hack/release/version.sh` checks both agree (also a unit test), and that ROADMAP.md has an entry marked with the version: the GitHub Release's notes are that entry (`hack/release/notes.sh`), the image with its digest and the install commands (since v0.129.0). |
+| `<version>` (e.g. `0.203.0`) | A release: the operator's version (`kubectl firebird version`, `PLUGIN_VERSION` in `operator/src/plugin/cli.ts`), published once, when the version first reaches `main`, together with the git tag `v<version>` and the GitHub Release carrying the install manifest. `config/deploy/deployment.yaml` pins it, so a checkout of a release deploys that release; `hack/release/version.sh` checks both agree (also a unit test), and that ROADMAP.md has an entry marked with the version: the GitHub Release's notes are that entry (`hack/release/notes.sh`), the image with its digest and the install commands (since v0.129.0). |
 | `latest` | The current `main`, published on every push that passed CI. |
 | `sha-<commit>` | The build of one commit of `main`. |
 
@@ -1332,6 +1332,7 @@ spec:
       dataDurability: required      # default; or preferred
       standbyUnavailableSeconds: 30 # preferred, or replaceUnavailable
       replaceUnavailable: false     # replace a standby down that long by another replica
+      failoverQuorum: false         # hold a failover while no attached standby is ready
       detachForUpdates: false       # required only: see Rolling updates below
       number: 1                     # synchronous standbys (default 1, at most instances - 1)
       nodeFailureDomainKeys:        # standbys outside the primary's zone when possible
@@ -1443,7 +1444,23 @@ as before. It needs a replica beyond the standbys: at least `number + 2` instanc
   transaction is lost. It is promoted in place like an elected replica; its journal continues
   after the last segment it saw archived on the old primary. The other replicas, which may lack the old primary's unshipped segments,
   are re-seeded from it, like the old primary when it returns. Without a ready standby, the
-  election runs as for asynchronous replication.
+  election runs as for asynchronous replication, unless `failoverQuorum` holds it (below).
+- **Quorum-based failover** (since v0.203.0, `synchronous.failoverQuorum`, CloudNativePG's
+  `failoverQuorum`). Only the attached standbys are sure to have every committed transaction: the
+  asynchronous replicas apply the journal segment by segment, so the most advanced of them may
+  lack the last commits. When the primary fails while no attached standby is ready (down, fenced,
+  restarting), the election above would promote such a replica, and the standby, the old primary
+  and the other replicas would be re-seeded from it: those commits are lost. With
+  `failoverQuorum: true` the failover is held instead: a `FailoverHeld` warning (`primary db-0
+  unavailable since ...: failover held until the synchronous standby db-1 is ready, or the primary
+  recovers (synchronous.failoverQuorum)`) and `status.failoverHeldSince`, and nothing is promoted
+  until a standby is ready again (it is then promoted as above, its message saying the failover
+  was held) or the primary recovers (`FailoverReleased`). Writes are unavailable meanwhile: the
+  setting trades availability for no lost commit, as with CloudNativePG. To give up the wait and
+  elect a replica anyway, set `failoverQuorum: false`; the held failover then runs at once. It
+  applies only while a standby is attached: with `preferred`, a standby already detached for being
+  unavailable no longer holds a failover (commits since then were asynchronous). Firebird 4
+  attaches no standby, so it never holds there. Default false.
 - **Rolling updates** restart nothing while a sync-standby Job runs, and the standby last of the
   replicas, only once it is detached:
   with another updated replica ready and caught up, the standby is handed over to it first
@@ -2708,7 +2725,7 @@ The operator records Kubernetes events on its resources (CloudNativePG 1.29 / 1.
 
 | Resource | Reasons |
 |---|---|
-| `FirebirdCluster` | `ImageCatalogChanged`, `ImageCatalogUnresolved` (warning); `ManagedServiceConflict` (warning); `SwitchoverStarted`, `SwitchoverPromoting`, `SwitchoverCompleted`, `SwitchoverFailed` (warning); `PrimaryNotReady`, `FailoverStarted`, `FailingOver`, `FailoverFailed` (warnings), `FailoverCancelled`, `FailoverCompleted`, `PrimaryRejoined`, `PrimaryLeaseHeld`, `PrimaryLeaseDefaulted`, `PodAntiAffinityDefaulted`, `PrimaryLeaseMigrationStarted`, `PrimaryLeaseMigrated`, `PrimaryLeaseMigrationSkipped`; `SyncStandbyAttaching`, `SyncStandbyAttached`, `SyncStandbyDetaching`, `SyncStandbyDetached`, `SyncStandbyReplacing`, `SyncStandbyReplaced`, `SyncStandbyFailed` (warning); `TLSCertificateIgnored` (warning); `InstanceFenced`, `InstanceUnfenced`, `FencingFailed` (warning); `ReseedStarted`, `ReseedCompleted`; `RollingUpdate`, `RollingUpdateCompleted`; `ReplicaLagging`, `JournalBehindReplicas`, `ReplicaDiverged`, `PromotionHeaderRetried` (warnings); `VolumeResizing`, `VolumeResizeFailed` (warning); `ReplicaClusterRepositioning`, `ReplicaClusterFollowFailed` (warning), `ReplicaClusterPromoting`, `ReplicaClusterPromoted`; `ImageCheckStarted`, `ImageChecked`, `ImageRefused` (warning); `MajorUpgradeStarted`, `MajorUpgradeConverting`, `MajorUpgradeStarting`, `MajorUpgradeCompleted`, `MajorUpgradeFailed` (warning), `MajorUpgradeAbandoned`; `ReconcileFailed` (warning) |
+| `FirebirdCluster` | `ImageCatalogChanged`, `ImageCatalogUnresolved` (warning); `ManagedServiceConflict` (warning); `SwitchoverStarted`, `SwitchoverPromoting`, `SwitchoverCompleted`, `SwitchoverFailed` (warning); `PrimaryNotReady`, `FailoverStarted`, `FailingOver`, `FailoverFailed` (warnings), `FailoverCancelled`, `FailoverHeld` (warning), `FailoverReleased`, `FailoverCompleted`, `PrimaryRejoined`, `PrimaryLeaseHeld`, `PrimaryLeaseDefaulted`, `PodAntiAffinityDefaulted`, `PrimaryLeaseMigrationStarted`, `PrimaryLeaseMigrated`, `PrimaryLeaseMigrationSkipped`; `SyncStandbyAttaching`, `SyncStandbyAttached`, `SyncStandbyDetaching`, `SyncStandbyDetached`, `SyncStandbyReplacing`, `SyncStandbyReplaced`, `SyncStandbyFailed` (warning); `TLSCertificateIgnored` (warning); `InstanceFenced`, `InstanceUnfenced`, `FencingFailed` (warning); `ReseedStarted`, `ReseedCompleted`; `RollingUpdate`, `RollingUpdateCompleted`; `ReplicaLagging`, `JournalBehindReplicas`, `ReplicaDiverged`, `PromotionHeaderRetried` (warnings); `VolumeResizing`, `VolumeResizeFailed` (warning); `ReplicaClusterRepositioning`, `ReplicaClusterFollowFailed` (warning), `ReplicaClusterPromoting`, `ReplicaClusterPromoted`; `ImageCheckStarted`, `ImageChecked`, `ImageRefused` (warning); `MajorUpgradeStarted`, `MajorUpgradeConverting`, `MajorUpgradeStarting`, `MajorUpgradeCompleted`, `MajorUpgradeFailed` (warning), `MajorUpgradeAbandoned`; `ReconcileFailed` (warning) |
 | `FirebirdBackup` | `BackupStarted`, `BackupCompleted`, `BackupFailed` (warning) |
 | `FirebirdScheduledBackup` | `ScheduleSuspended`, `ScheduleResumed`; `RestoreDrillStarted`, `RestoreDrillSucceeded`, `RestoreDrillFailed` (warning) |
 | `FirebirdRestore` | `RestoreStarted`, `RestoreCompleted`, `RestoreFailed` (warning) |

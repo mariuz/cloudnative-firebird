@@ -212,7 +212,9 @@ operator's code:
   (v0.61.0), each with every committed transaction, which a failover promotes without loss; a
   commit-time quorum of several standbys is not possible with Firebird, which waits for every
   `sync_replica`. `synchronous.replaceUnavailable` (v0.202.0) replaces an unavailable standby by
-  another replica in one pause instead.
+  another replica in one pause instead. Since v0.203.0 `synchronous.failoverQuorum` holds
+  a failover while no attached standby is ready, instead of electing an asynchronous replica that
+  may lack the last commits (CloudNativePG's `failoverQuorum`).
 - Barman Cloud plugin migration: backups here run as Jobs, their transfers through the agent's
   `fb-agent objects` (the `aws` CLI was removed in v0.193.0), so the transport is already outside
   the operator image.

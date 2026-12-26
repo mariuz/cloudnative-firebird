@@ -636,6 +636,84 @@ describe('synchronous replication and failover, switchover, re-seeding', () => {
     expect(job.spec!.template.spec!.containers[0].env!.find((e) => e.name === 'CANDIDATES')?.value).toBe('db-2.db-headless');
   });
 
+  describe('synchronous.failoverQuorum', () => {
+    const quorumCluster = (status: FirebirdCluster['status'], failoverQuorum = true): FirebirdCluster => {
+      const c = syncCluster(status);
+      c.spec.replication!.synchronous = { failoverQuorum };
+      return c;
+    };
+    const events = (s: ReturnType<typeof setup>) =>
+      s.fn('createNamespacedEvent').mock.calls.map((c) => c[0].body as { reason: string; type: string; message: string });
+    const switchover = (s: ReturnType<typeof setup>) =>
+      s.fn('patchNamespacedCustomObjectStatus').mock.calls.map((c) => c[0].body[0]).find((op) => op.path === '/status/switchover')?.value;
+    const standbyDown = [pod('db-0', 'u0', false), pod('db-1', 'u1', false), pod('db-2', 'u2')];
+
+    it('holds the failover while no attached standby is ready, instead of electing a replica', async () => {
+      const s = setup({ pods: standbyDown });
+      await s.controller.reconcile(quorumCluster({ primaryNotReadySince: longAgo, synchronous: attached }));
+      expect(s.created().some((j) => j.metadata?.name === 'db-failover')).toBe(false);
+      expect(switchover(s)).toBeUndefined();
+      expect(s.status().primaryNotReadySince).toBe(longAgo);
+      expect(s.status().failoverHeldSince).toBeDefined();
+      const held = events(s).find((e) => e.reason === 'FailoverHeld')!;
+      expect(held.type).toBe('Warning');
+      expect(held.message).toContain('until the synchronous standby db-1 is ready');
+      // reported once: a later reconcile keeps the time and sends no second event
+      const again = setup({ pods: standbyDown });
+      await again.controller.reconcile(quorumCluster({ primaryNotReadySince: longAgo, failoverHeldSince: longAgo, synchronous: attached }));
+      expect(again.status().failoverHeldSince).toBe(longAgo);
+      expect(events(again).some((e) => e.reason === 'FailoverHeld')).toBe(false);
+      expect(again.created().some((j) => j.metadata?.name === 'db-failover')).toBe(false);
+    });
+
+    it('names every attached standby it waits for, and none being detached', async () => {
+      const both = { standby: 'db-2', primary: 'db-0', standbys: ['db-1', 'db-2'], phase: 'Attached' as const, time: longAgo };
+      const pods = [pod('db-0', 'u0', false), pod('db-1', 'u1', false), pod('db-2', 'u2', false), pod('db-3', 'u3')];
+      const four = (status: FirebirdCluster['status']) => { const c = quorumCluster(status); c.spec.instances = 4; return c; };
+      const s = setup({ pods });
+      await s.controller.reconcile(four({ primaryNotReadySince: longAgo, synchronous: both }));
+      expect(events(s).find((e) => e.reason === 'FailoverHeld')?.message).toContain('db-1 or db-2 is ready');
+      expect(s.created().some((j) => j.metadata?.name === 'db-failover')).toBe(false);
+    });
+
+    it('promotes the standby once it is ready again, saying the failover was held', async () => {
+      const s = setup();
+      await s.controller.reconcile(quorumCluster({ primaryNotReadySince: longAgo, failoverHeldSince: longAgo, synchronous: attached }));
+      const promoting = switchover(s);
+      expect(promoting).toMatchObject({ kind: 'failover', target: 'db-1', phase: 'Promoting' });
+      expect(promoting.message).toContain(`after the failover was held since ${longAgo}`);
+      expect(s.status().failoverHeldSince).toBeUndefined();
+    });
+
+    it('lets the primary recover without a failover, and reports the hold released', async () => {
+      const s = setup({ pods: [pod('db-0', 'u0'), pod('db-1', 'u1', false), pod('db-2', 'u2')] });
+      await s.controller.reconcile(quorumCluster({ primaryNotReadySince: longAgo, failoverHeldSince: longAgo, synchronous: attached }));
+      expect(s.status().failoverHeldSince).toBeUndefined();
+      expect(s.status().primaryNotReadySince).toBeUndefined();
+      expect(events(s).find((e) => e.reason === 'FailoverReleased')?.message).toContain('db-0 recovered');
+    });
+
+    it('elects as before when turned off while held, with no standby attached, or on Firebird 4', async () => {
+      const off = setup({ pods: standbyDown });
+      await off.controller.reconcile(quorumCluster({ primaryNotReadySince: longAgo, failoverHeldSince: longAgo, synchronous: attached }, false));
+      expect(off.created().some((j) => j.metadata?.name === 'db-failover')).toBe(true);
+      expect(off.status().failoverHeldSince).toBeUndefined();
+      const detached = setup({ pods: standbyDown });
+      await detached.controller.reconcile(
+        quorumCluster({ primaryNotReadySince: longAgo, synchronous: { ...attached, phase: 'Detached', standbys: [] } }),
+      );
+      expect(detached.created().some((j) => j.metadata?.name === 'db-failover')).toBe(true);
+      const segment = vi.fn().mockImplementation(async (_h: string, _p: number, line: string) => (line.endsWith(' VERSION') ? ['OK 4.0.7'] : []));
+      const fb4 = setup({ pods: [pod('db-0', 'u0'), pod('db-1', 'u1'), pod('db-2', 'u2')], segment });
+      await fb4.controller.reconcile(quorumCluster({ synchronous: attached }));
+      fb4.fn('listNamespacedPod').mockImplementation(({ labelSelector }: { labelSelector: string }) =>
+        Promise.resolve({ items: labelSelector.startsWith('job-name=') ? [] : standbyDown }),
+      );
+      await fb4.controller.reconcile(quorumCluster({ primaryNotReadySince: longAgo, synchronous: attached }));
+      expect(fb4.created().some((j) => j.metadata?.name === 'db-failover')).toBe(true);
+    });
+  });
+
   it('detaches the standby before a planned switchover', async () => {
     const s = setup({ pods: [pod('db-0', 'u0'), pod('db-1', 'u1'), pod('db-2', 'u2')] });
     await s.controller.reconcile(syncCluster({ synchronous: attached }, { [TARGET_PRIMARY_ANNOTATION]: 'db-2' }));

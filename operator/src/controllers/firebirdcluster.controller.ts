@@ -142,6 +142,7 @@ import {
 import {
   SyncPlanInput,
   attachedStandbys,
+  failoverQuorumStandbys,
   failureDomain,
   failureDomainKeys,
   syncUnsupportedReason,
@@ -287,6 +288,8 @@ interface SwitchoverResult {
   reseed: Record<string, string>;
   status?: SwitchoverStatus;
   primaryNotReadySince?: string;
+  /** Since when the failover has been held for a synchronous standby (synchronous.failoverQuorum) */
+  failoverHeldSince?: string;
   /** The stored rolling update status (the reconcile may have started from a stale watch copy) */
   rollingUpdate?: RollingUpdateStatus;
   /** A planned switchover is wanted (targetPrimary annotation) but not started */
@@ -680,6 +683,7 @@ export class FirebirdClusterController {
         ...(replicaCluster ? { replicaCluster } : {}),
         ...(switchover.status ? { switchover: switchover.status } : {}),
         primaryNotReadySince: switchover.primaryNotReadySince,
+        failoverHeldSince: switchover.failoverHeldSince,
         synchronous,
         journalArchiveSequence,
         ...(volumes ? { volumes } : {}),
@@ -1356,6 +1360,7 @@ export class FirebirdClusterController {
     result.status = state;
     // the unavailability timer only runs while automatic failover is enabled
     result.primaryNotReadySince = failover?.enabled ? current.status?.primaryNotReadySince : undefined;
+    result.failoverHeldSince = failover?.enabled ? current.status?.failoverHeldSince : undefined;
     const wantsSwitchover =
       desired !== undefined &&
       desired !== '' &&
@@ -1434,6 +1439,15 @@ export class FirebirdClusterController {
         // a fenced primary is never failed over, a primary restarted by a rolling update, shut
         // down by a sync-standby Job or in its smart shutdown not yet
         result.primaryNotReadySince = undefined;
+        result.failoverHeldSince = undefined;
+        if (current.status?.failoverHeldSince && primaryReady) {
+          await this.event(
+            cluster,
+            'Normal',
+            EventReason.FailoverReleased,
+            `primary ${primaryPod} recovered: the failover held since ${current.status.failoverHeldSince} is not needed`,
+          );
+        }
       } else {
         const since = current.status?.primaryNotReadySince ?? now;
         result.primaryNotReadySince = since;
@@ -1464,6 +1478,7 @@ export class FirebirdClusterController {
           const primaryVersion = this.engineVersions.get(podOf(primaryPod)?.metadata?.uid ?? '');
           const standby = syncUnsupportedReason(primaryVersion) ? undefined : promotable[0];
           const standbyPod = standby ? podOf(standby) : undefined;
+          const heldSince = current.status?.failoverHeldSince;
           if (sync && standby && standbyPod) {
             const reseed: Record<string, string> = {};
             for (const pod of pods.items) {
@@ -1477,7 +1492,10 @@ export class FirebirdClusterController {
               target: standby,
               from: primaryPod,
               phase: 'Promoting',
-              message: `primary unavailable since ${since}: promoting the synchronous standby ${standby} (no transaction lost); ${primaryPod} and the other replicas will be re-seeded`,
+              message:
+                `primary unavailable since ${since}: promoting the synchronous standby ${standby} (no transaction lost)` +
+                (heldSince ? `, ready again after the failover was held since ${heldSince}` : '') +
+                `; ${primaryPod} and the other replicas will be re-seeded`,
               startTime: now,
               targetToken: standbyPod.metadata?.uid ?? '',
               reseed,
@@ -1494,6 +1512,25 @@ export class FirebirdClusterController {
               MERGE_PATCH,
             );
             result.primaryNotReadySince = undefined;
+            result.failoverHeldSince = undefined;
+            return result;
+          }
+          // synchronous.failoverQuorum: an asynchronous replica may lack the last committed
+          // transactions, which only the attached standbys have: wait for one of them
+          const quorum = syncUnsupportedReason(primaryVersion) ? [] : failoverQuorumStandbys(cluster, sync);
+          if (quorum.length > 0) {
+            result.failoverHeldSince = heldSince ?? now;
+            if (!heldSince) {
+              log.warn({ primary: primaryPod, standbys: quorum }, 'Primary unavailable: failover held for a synchronous standby');
+              await this.event(
+                cluster,
+                'Warning',
+                EventReason.FailoverHeld,
+                `primary ${primaryPod} unavailable since ${since}: failover held until the synchronous standby ` +
+                  `${quorum.join(' or ')} is ready, or the primary recovers (synchronous.failoverQuorum); ` +
+                  `an asynchronous replica may lack the last committed transactions`,
+              );
+            }
             return result;
           }
           const candidates = pods.items
@@ -1505,6 +1542,7 @@ export class FirebirdClusterController {
             return result;
           }
           log.warn({ primary: primaryPod, since, candidates }, 'Primary unavailable: starting automatic failover');
+          result.failoverHeldSince = undefined;
           await persist({
             kind: 'failover',
             target: '',
@@ -1589,6 +1627,7 @@ export class FirebirdClusterController {
         );
         await this.batchApi.deleteNamespacedJob({ name: electionJob, namespace, propagationPolicy: 'Background' }).catch(() => undefined);
         result.primaryNotReadySince = undefined;
+        result.failoverHeldSince = undefined;
         return result;
       }
       let job;
@@ -1687,6 +1726,7 @@ export class FirebirdClusterController {
         MERGE_PATCH,
       );
       result.primaryNotReadySince = undefined;
+      result.failoverHeldSince = undefined;
       log.warn({ primary: target, failed: phase.from, sequence: election.sequence, reseed: Object.keys(reseed) }, 'Failing over');
     }
 

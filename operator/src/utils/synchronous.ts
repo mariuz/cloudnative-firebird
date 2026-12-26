@@ -94,6 +94,16 @@ export function synchronousMode(cluster: FirebirdCluster): boolean {
   return Boolean(cluster.spec.replication?.enabled && cluster.spec.replication.mode === 'sync');
 }
 
+/**
+ * synchronous.failoverQuorum: the attached standbys a failover must wait for when none of them can
+ * be promoted (each has every committed transaction; an asynchronous replica may lack the last
+ * ones). Empty when the option is off, outside mode sync, or with no standby attached.
+ */
+export function failoverQuorumStandbys(cluster: FirebirdCluster, status?: SynchronousStatus): string[] {
+  if (cluster.spec.replication?.synchronous?.failoverQuorum !== true || !synchronousMode(cluster)) return [];
+  return attachedStandbys(status).filter((s) => !(status?.phase === 'Detaching' && status.standby === s));
+}
+
 /** Builds the Job that attaches or detaches the synchronous standby (`fb-agent sync-standby`) */
 export function buildSyncStandbyJob(
   cluster: FirebirdCluster,

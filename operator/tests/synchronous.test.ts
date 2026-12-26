@@ -15,6 +15,7 @@ import {
   synchronousMembers,
   synchronousNumber,
   syncUnsupportedReason,
+  failoverQuorumStandbys,
 } from '../src/utils/synchronous';
 import { buildReplicationConf } from '../src/utils/replication';
 import { REPLICATION_LAG_ANNOTATION } from '../src/utils/routing';
@@ -593,6 +594,17 @@ describe('planSynchronous: replacing an unavailable standby (synchronous.replace
     expect(() => validateClusterSpec(spec({ number: 2, replaceUnavailable: true }, 3))).toThrow('needs at least 4 instances');
     expect(() => validateClusterSpec(spec({ number: 2, replaceUnavailable: false }, 3))).not.toThrow();
     expect(() => validateClusterSpec(spec({ replaceUnavailable: 'yes' }, 3))).toThrow('must be true or false');
+  });
+
+  it('validates failoverQuorum, and lists the standbys a failover waits for', () => {
+    const spec = (sync: object) => makeCluster({ synchronous: sync }, 3);
+    expect(() => validateClusterSpec(spec({ failoverQuorum: true }))).not.toThrow();
+    expect(() => validateClusterSpec(spec({ failoverQuorum: 'yes' }))).toThrow('synchronous.failoverQuorum must be true or false');
+    const status = { standby: 'db-2', primary: 'db-0', standbys: ['db-1', 'db-2'], phase: 'Attached' as const, time: '' };
+    expect(failoverQuorumStandbys(spec({ failoverQuorum: true }), status)).toEqual(['db-1', 'db-2']);
+    expect(failoverQuorumStandbys(spec({ failoverQuorum: true }), { ...status, phase: 'Detaching' })).toEqual(['db-1']);
+    expect(failoverQuorumStandbys(spec({}), status)).toEqual([]);
+    expect(failoverQuorumStandbys(spec({ failoverQuorum: true }), undefined)).toEqual([]);
   });
 });
 
