@@ -173,9 +173,12 @@ changes in v0.195.0 and added the first six below:
   promotion starts a timeline (`<pod>-<epoch> <branch segment>` in the replication directory's
   `timeline` history); the puller compares the timeline of the last segment it holds with the
   primary's (`TIMELINE`), stops at another one (`DIVERGED`), and the operator re-seeds it
-  (`ReplicaDiverged`). Not checked: a replica cluster's archive follower. Still open, related: a
-  synchronous standby not ready at the failover is passed over for the asynchronous election and
-  re-seeded (documented); CloudNativePG's quorum would hold the failover back instead.
+  (`ReplicaDiverged`). Not checked: a replica cluster's archive follower.
+- [x] **Synchronous standby not ready at the failover** (CloudNativePG's `failoverQuorum`, v0.203.0):
+  with `synchronous.failoverQuorum` a failover while no attached standby is ready is held
+  (`FailoverHeld`, `status.failoverHeldSince`) until one is ready, then promoted without loss, or
+  the primary recovers (`FailoverReleased`); off (the default), the asynchronous election runs and
+  the standby is re-seeded, as before.
 
 - [ ] **Export logs over OpenTelemetry** (CloudNativePG #11783, 1.31): the operator's logs, and
   optionally the instances' (`firebird.log`, `replication.log`, the agent's), sent over OTLP (gRPC

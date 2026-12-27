@@ -614,6 +614,14 @@ spec:
                             synchronous on number standbys (the nearest to an "any N of M" quorum:
                             Firebird waits for every sync_replica). Default false.
                           type: boolean
+                        failoverQuorum:
+                          description: >-
+                            Quorum-based failover: an automatic failover promotes only an attached
+                            synchronous standby (it has every committed transaction). While none is
+                            ready, the failover is held until one is or the primary recovers, instead
+                            of electing an asynchronous replica that may lack the last commits.
+                            Default false.
+                          type: boolean
                     journalDirectory:
                       description: >
                         Base directory for replication files on each instance's volume; journal,
@@ -1868,6 +1876,11 @@ spec:
                     type: string
                 primaryNotReadySince:
                   description: Since when the primary pod has not been ready (automatic failover)
+                  type: string
+                failoverHeldSince:
+                  description: >-
+                    Since when an automatic failover has been held for a synchronous standby to be
+                    ready (synchronous.failoverQuorum)
                   type: string
                 journalArchiveSequence:
                   description: >-

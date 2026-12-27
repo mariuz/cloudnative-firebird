@@ -4584,6 +4584,40 @@ jobs:
           done
           [ -n "$caught" ] || { echo "sync-2 did not continue from the journal"; kubectl logs sync-2 -c segment-puller --tail=30 || true; exit 1; }
           echo "an unavailable synchronous standby was replaced in one step; it continued from the journal"
+          # quorum-based failover (synchronous.failoverQuorum): the standby sync-0 and then the primary
+          # sync-1 shut down; the asynchronous replica sync-2 is ready but may lack the last commits,
+          # so the failover is held until sync-0 is ready again, then sync-0 is promoted
+          kubectl patch firebirdcluster sync --type merge \
+            -p '{"spec":{"replication":{"synchronous":{"replaceUnavailable":false,"failoverQuorum":true}}}}'
+          sql sync-1 "insert into app values (105, 'before the held failover'); commit;" >/dev/null
+          [ "$(sql sync-0 'select count(*) from app where id = 105;' | awk '$1 ~ /^[0-9]+$/ { print $1 }')" = 1 ]
+          last_failover=$(kubectl get firebirdcluster sync -o jsonpath={.status.switchover.startTime})
+          fbsvc sync-0 prp_shutdown_mode prp_sm_full prp_force_shutdown 0
+          fbsvc sync-1 prp_shutdown_mode prp_sm_full prp_force_shutdown 0
+          timeout 300 bash -c 'until [ -n "$(kubectl get firebirdcluster sync -o jsonpath={.status.failoverHeldSince})" ]; do sleep 5; done' \
+            || { kubectl get firebirdcluster sync -o jsonpath='{.status}'; echo; exit 1; }
+          kubectl get events --field-selector involvedObject.name=sync -o jsonpath='{range .items[*]}{.reason} {.message}{"\n"}{end}' \
+            | grep -E '^FailoverHeld primary sync-1 unavailable since .*: failover held until the synchronous standby sync-0 is ready'
+          # held: no election and no promotion meanwhile, though sync-2 is ready
+          sleep 30
+          ! kubectl get job sync-failover >/dev/null 2>&1
+          [ "$(kubectl get firebirdcluster sync -o jsonpath={.status.switchover.startTime})" = "$last_failover" ]
+          [ "$(kubectl get lease sync-lease -o jsonpath={.spec.holderIdentity})" = "sync-1" ]
+          echo "the failover is held while the synchronous standby is not ready"
+          fbsvc sync-0 prp_online_mode prp_sm_normal
+          for n in $(seq 1 120); do
+            state=$(kubectl get firebirdcluster sync -o jsonpath='{.status.switchover.kind} {.status.switchover.phase} {.status.switchover.startTime}')
+            case "$state" in "failover Completed $last_failover") ;; "failover Completed "?*) break ;; "failover Failed "*) break ;; esac
+            sleep 5
+          done
+          kubectl get firebirdcluster sync -o jsonpath='{.status.switchover.kind} {.status.switchover.phase} {.status.switchover.target}' \
+            | grep -q '^failover Completed sync-0$' || { kubectl get firebirdcluster sync -o jsonpath='{.status.switchover}'; echo; exit 1; }
+          kubectl get firebirdcluster sync -o jsonpath='{.status.switchover.message}'; echo
+          kubectl get events --field-selector involvedObject.name=sync -o jsonpath='{range .items[*]}{.message}{"\n"}{end}' \
+            | grep -q 'promoting the synchronous standby sync-0 (no transaction lost), ready again after the failover was held since'
+          [ -z "$(kubectl get firebirdcluster sync -o jsonpath={.status.failoverHeldSince})" ]
+          [ "$(count sync-0)" = 20 ] || { echo "the promoted standby has $(count sync-0) rows, expected 20"; exit 1; }
+          echo "the held failover promoted the synchronous standby once it was ready, without losing a transaction"
           kubectl delete firebirdcluster sync --wait=false
 
       - name: Verify Kubernetes events
