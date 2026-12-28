@@ -2572,6 +2572,33 @@ jobs:
           sql "$primary" "create table upgraded (id int primary key, s varchar(20)); commit; insert into upgraded values (1, 'before'); commit; create user upgrader password 'Upgr4de'; commit;"
           ods() { kubectl exec "$1" -c firebird -- gstat -h "$DB" | sed -n 's/^[[:space:]]*ODS version[[:space:]]*\([0-9.]*\).*/\1/p'; }
           [ "$(ods "$primary")" = 13.1 ]
+          # a replicated declarative database: converted on the primary, seeded again on the replica
+          kubectl apply -f - <<'EOF'
+          apiVersion: firebird.cloudnative-firebird.io/v1
+          kind: FirebirdDatabase
+          metadata:
+            name: mupsales
+          spec:
+            clusterName: mup
+            initSql: "CREATE TABLE s (id INTEGER PRIMARY KEY); COMMIT; INSERT INTO s VALUES (1); COMMIT;"
+          EOF
+          timeout 300 bash -c 'until [ "$(kubectl get firebirddatabase mupsales -o jsonpath={.status.phase})" = Ready ]; do sleep 3; done' \
+            || { kubectl get firebirddatabase mupsales -o yaml; kubectl logs job/database-mupsales || true; exit 1; }
+          timeout 120 bash -c 'until [ "$(kubectl get firebirdcluster mup -o jsonpath={.status.replicatedDatabases[*]})" = mupsales.fdb ]; do sleep 3; done'
+          S=/var/lib/firebird/data/mupsales.fdb
+          srows() { kubectl exec "$1" -c firebird -- bash -c "echo \"select 'rows=' || count(*) from s;\" | isql -q localhost:$S" 2>/dev/null | sed -n 's/.*rows=\([0-9]*\).*/\1/p'; }
+          primary=$(kubectl get lease mup-lease -o jsonpath={.spec.holderIdentity})
+          replica=mup-0; [ "$primary" = mup-0 ] && replica=mup-1
+          for i in $(seq 1 180); do [ "$(srows "$replica")" = 1 ] && break; sleep 5; done
+          [ "$(srows "$replica")" = 1 ] \
+            || { kubectl get pods -l firebird.cloudnative-firebird.io/cluster=mup; kubectl get firebirdcluster mup -o jsonpath='{.status}'; exit 1; }
+          # the instances rolled onto the template with mupsales.fdb, and stay as they are
+          timeout 600 bash -c 'until [ "$(kubectl get statefulset mup -o jsonpath={.status.updatedReplicas}/{.status.readyReplicas})" = 2/2 ] &&
+            [ -z "$(kubectl get firebirdcluster mup -o jsonpath={.status.rollingUpdate})" ]; do sleep 5; done' \
+            || { kubectl get pods -l firebird.cloudnative-firebird.io/cluster=mup; kubectl get firebirdcluster mup -o jsonpath='{.status}'; exit 1; }
+          primary=$(kubectl get lease mup-lease -o jsonpath={.spec.holderIdentity})
+          replica=mup-0; [ "$primary" = mup-0 ] && replica=mup-1
+          echo "mupsales.fdb replicated to $replica before the upgrade"
           # the plugin's dry run: its own image check, each volume measured, nothing changed
           (cd operator && npm run build >/dev/null)
           chmod +x operator/dist/plugin/kubectl-firebird.js
@@ -2581,7 +2608,8 @@ jobs:
           grep -qE '^From: +firebirdsql/firebird:5 \(Firebird 5\.[0-9.]+, ODS 13\.1\)$' /tmp/upgrade-plan.txt
           grep -qE '^To: +firebirdsql/firebird:6-snapshot \(Firebird 6\.[0-9.]+, ODS 14\.0\)$' /tmp/upgrade-plan.txt
           grep -qE '^Outcome: +major upgrade' /tmp/upgrade-plan.txt
-          grep -qE "^$primary +primary +database [0-9.]+ [KMG]iB, security [0-9.]+ [KMG]iB +[0-9.]+ [KMG]iB +[0-9.]+ [KMGT]iB +ok$" /tmp/upgrade-plan.txt
+          grep -qE "^$primary +primary +database [0-9.]+ [KMG]iB, mupsales.fdb [0-9.]+ [KMG]iB, security [0-9.]+ [KMG]iB +[0-9.]+ [KMG]iB +[0-9.]+ [KMGT]iB +ok$" /tmp/upgrade-plan.txt
+          grep -q "^Replication: $primary's database and the replicated mupsales.fdb are converted; mup-[01] discards its copies" /tmp/upgrade-plan.txt
           grep -qE '^mup-[01] +replica +security [0-9.]+ [KMG]iB .* ok$' /tmp/upgrade-plan.txt
           grep -qE '^Offline: +about [0-9]+m' /tmp/upgrade-plan.txt
           grep -q '^Dry run only: --apply makes the change' /tmp/upgrade-plan.txt
@@ -2616,6 +2644,17 @@ jobs:
           kubectl exec "$primary" -c firebird -- bash -c "echo 'select current_user from rdb\$database;' | isql -q -u upgrader -p Upgr4de localhost:$DB" | grep -q UPGRADER
           sql "$primary" "insert into upgraded values (2, 'after'); commit;"
           timeout 180 bash -c "until kubectl exec $replica -c firebird -- bash -c \"echo \\\"select 'rows=' || count(*) from upgraded;\\\" | isql -q localhost:$DB\" | grep -q 'rows=2'; do sleep 5; done"
+          # the declarative database too: converted on the primary, seeded again on the replica
+          for pod in mup-0 mup-1; do
+            timeout 300 bash -c "until kubectl exec $pod -c firebird -- test -f $S; do sleep 5; done" || { echo "no $S on $pod"; kubectl logs $pod -c segment-puller --tail=50 || true; exit 1; }
+          done
+          [ "$(kubectl exec "$primary" -c firebird -- gstat -h "$S" | sed -n 's/^[[:space:]]*ODS version[[:space:]]*\([0-9.]*\).*/\1/p')" = 14.0 ]
+          [ "$(srows "$primary")" = 1 ]
+          kubectl exec "$primary" -c firebird -- bash -c "echo 'insert into s values (2); commit;' | isql -q localhost:$S"
+          for i in $(seq 1 60); do [ "$(srows "$replica")" = 2 ] && break; sleep 5; done
+          [ "$(srows "$replica")" = 2 ] \
+            || { echo "mupsales.fdb did not replicate after the upgrade"; kubectl logs $replica -c segment-puller --tail=50 || true; exit 1; }
+          echo "the declarative database was converted on the primary and seeded again on the replica"
           # back to Firebird 5 is refused: the instances keep Firebird 6
           kubectl patch firebirdcluster mup --type merge -p '{"spec":{"imageName":"firebirdsql/firebird:5"}}'
           timeout 300 bash -c "until [ \"\$(kubectl get firebirdcluster mup -o jsonpath='{.status.imageCheck.phase}')\" = Refused ]; do sleep 5; done" \

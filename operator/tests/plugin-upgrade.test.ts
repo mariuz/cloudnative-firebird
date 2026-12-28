@@ -159,7 +159,7 @@ describe('kubectl firebird upgrade: the plan', () => {
     expect(text).toMatch(/db-1\s+primary\s+database 1\.0 GiB, security 2\.0 MiB\s+2\.0 GiB\s+5\.0 GiB\s+ok/);
     // 2 x 1026 MiB at 20 MiB/s, and two minutes to stop and start
     expect(text).toContain('Offline:     about 3m 43s');
-    expect(text).toContain("db-1's database is converted; db-0 discard theirs and are seeded again from it (1.0 GiB each)");
+    expect(text).toContain("db-1's database is converted; db-0 discards its copies and is seeded again from it (1.0 GiB each)");
     expect(text).toContain('take a new base backup');
   });
 
@@ -171,28 +171,44 @@ describe('kubectl firebird upgrade: the plan', () => {
     expect(text).not.toContain('Replication:');
   });
 
-  it('blocks on a volume without the space, on declarative databases, and on an upgrade under way', () => {
+  it('converts the declarative databases and other data files, which a replica discards only when they are replicated', () => {
+    const orders = '/var/lib/firebird/data/orders.fdb';
+    const restored = '/var/lib/firebird/data/restore-nightly.fdb';
     const plan = upgradePlan(
       base({
-        cluster: makeCluster({}, { majorUpgrade: { from: 'a', to: 'b', fromOds: '13.1', toOds: '14.0', phase: 'Failed' } }),
+        cluster: makeCluster({}, { replicatedDatabases: ['audit.fdb'] }),
         volumes: [
-          { pod: 'db-0', free: 5 * GiB, files: { [SECURITY_DB]: MiB, '/var/lib/firebird/data/orders.fdb': 300 * MiB }, leftover: GiB },
-          { pod: 'db-1', free: GiB, files: { [DB]: GiB, [SECURITY_DB]: MiB, '/var/lib/firebird/data/orders.fdb': 300 * MiB } },
+          { pod: 'db-0', free: 5 * GiB, files: { [DB]: GiB, [SECURITY_DB]: MiB, [orders]: 300 * MiB, [restored]: 100 * MiB, '/var/lib/firebird/data/tiny.fdb': 10 } },
+          { pod: 'db-1', free: 5 * GiB, files: { [DB]: GiB, [SECURITY_DB]: MiB, [orders]: 300 * MiB, '/var/lib/firebird/data/system/other.fdb': GiB } },
         ],
-        databases: [
-          { metadata: { name: 'orders' }, spec: { clusterName: 'db' }, status: { path: '/var/lib/firebird/data/orders.fdb' } } as FirebirdDatabase,
-          { metadata: { name: 'audit' }, spec: { clusterName: 'db', databaseName: 'audit.fdb' } } as FirebirdDatabase,
-          { metadata: { name: 'other' }, spec: { clusterName: 'another' } } as FirebirdDatabase,
+        databases: [{ metadata: { name: 'orders' }, spec: { clusterName: 'db' }, status: { path: orders } } as FirebirdDatabase],
+      }),
+    );
+    expect(plan.blockers).toEqual([]);
+    const text = plan.lines.join('\n');
+    // the replica keeps (converts) only what is not replicated: the restored file and its security database
+    expect(text).toMatch(/db-0\s+replica\s+restore-nightly\.fdb 100\.0 MiB, security 1\.0 MiB\s+202\.0 MiB\s+5\.0 GiB\s+ok/);
+    expect(text).toMatch(/db-1\s+primary\s+database 1\.0 GiB, orders\.fdb 300\.0 MiB, security 1\.0 MiB\s+2\.6 GiB\s+5\.0 GiB\s+ok/);
+    expect(text).toContain("db-1's database and the replicated audit.fdb, orders.fdb are converted; db-0 discards its copies and is seeded again from it (1.3 GiB each)");
+  });
+
+  it('blocks on a volume without the space and on an upgrade under way', () => {
+    const plan = upgradePlan(
+      base({
+        cluster: makeCluster({ replication: undefined }, { majorUpgrade: { from: 'a', to: 'b', fromOds: '13.1', toOds: '14.0', phase: 'Failed' } }),
+        primary: undefined,
+        volumes: [
+          { pod: 'db-0', free: 5 * GiB, files: { [DB]: GiB, [SECURITY_DB]: MiB, '/var/lib/firebird/data/orders.fdb': 300 * MiB }, leftover: GiB },
+          { pod: 'db-1', free: 2 * GiB, files: { [DB]: GiB, [SECURITY_DB]: MiB, '/var/lib/firebird/data/orders.fdb': 300 * MiB } },
         ],
       }),
     );
-    expect(plan.blockers).toHaveLength(4);
-    expect(plan.blockers[0]).toBe('a major upgrade from a to b is Failed: let it finish (or abandon it) first');
-    expect(plan.blockers[1]).toMatch(/^FirebirdDatabase orders \(\/var\/lib\/firebird\/data\/orders\.fdb, 300\.0 MiB on db-0\) is not converted by the major upgrade: Firebird 6\.0\.0\.2455 cannot open it/);
-    expect(plan.blockers[2]).toBe('db-1 has 1.0 GiB free, the conversion needs 2.0 GiB (a backup and a new file of 1.0 GiB): grow spec.storage.size first');
-    expect(plan.blockers[3]).toMatch(/^FirebirdDatabase audit \(\/var\/lib\/firebird\/data\/audit\.fdb\) is not converted/);
+    expect(plan.blockers).toEqual([
+      'a major upgrade from a to b is Failed: let it finish (or abandon it) first',
+      'db-1 has 2.0 GiB free, the conversion needs 2.6 GiB (a backup and a new file of 1.3 GiB): grow spec.storage.size first',
+    ]);
     expect(plan.warnings).toEqual([`db-0 keeps 1.0 GiB in ${UPGRADE_WORK_DIR} from an earlier upgrade: delete what is verified to free it`]);
-    expect(plan.lines.join('\n')).toMatch(/db-1\s+primary.*NOT ENOUGH/);
+    expect(plan.lines.join('\n')).toMatch(/db-1\s+standalone\s+database 1\.0 GiB, orders\.fdb 300\.0 MiB, security 1\.0 MiB.*NOT ENOUGH/);
   });
 
   it('warns about what the operator waits for, and volumes it could not measure', () => {
@@ -210,7 +226,7 @@ describe('kubectl firebird upgrade: the plan', () => {
       'the primary db-1 is fenced: the upgrade waits until it is unfenced',
       'db-0 could not be measured (the instance is Pending): check its free space by hand',
     ]);
-    expect(plan.lines.join('\n')).toMatch(/db-0\s+replica\s+security\s+\?\s+\?\s+not measured: the instance is Pending/);
+    expect(plan.lines.join('\n')).toMatch(/db-0\s+replica\s+security, other files\s+\?\s+\?\s+not measured: the instance is Pending/);
   });
 
   it('reports a compatible change, a refused one and a failed check without measuring', () => {

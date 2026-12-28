@@ -47,15 +47,18 @@ echo "$result"
 
 /**
  * Run in each instance's firebird container: the volume's size and free bytes, the size of each
- * file named that exists, and what an earlier upgrade left in the work directory.
+ * file named that exists and of every database file directly in the data directory, and what an earlier upgrade left in the work directory.
  * Arguments: the data directory, the work directory, then the files.
  */
 export const VOLUME_SCRIPT = [
   'set -u',
   'df -Pk "$1" | awk \'NR == 2 { printf "volume %.0f %.0f\\n", $2 * 1024, $4 * 1024 }\'',
+  'data="$1"',
   'work="$2"',
   'shift 2',
   'for f in "$@"; do if [ -f "$f" ]; then echo "file $(stat -c %s "$f") $f"; fi; done',
+  // every database file in the data directory, as major-upgrade.sh lists them
+  'for f in "$data"/*.fdb; do if [ -f "$f" ]; then echo "file $(stat -c %s "$f") $f"; fi; done',
   'if [ -d "$work" ]; then du -sk "$work" | awk \'{ printf "leftover %.0f\\n", $1 * 1024 }\'; fi',
 ].join('\n');
 
@@ -197,6 +200,13 @@ export function parseVolumeFacts(pod: string, output: string): VolumeFacts {
   return facts;
 }
 
+const fileOf = (path: string) => path.slice(path.lastIndexOf('/') + 1);
+
+/** A file directly in the data directory named *.fdb: the files major-upgrade.sh converts besides the security database */
+export function isDataFile(path: string): boolean {
+  return path.startsWith(`${DATA_DIR}/`) && !path.slice(DATA_DIR.length + 1).includes('/') && path.endsWith('.fdb');
+}
+
 /** The files of a cluster's declarative databases (FirebirdDatabase), by resource name */
 export function declarativeDatabases(databases: FirebirdDatabase[], cluster: string): { name: string; path: string }[] {
   return databases
@@ -319,29 +329,41 @@ export function upgradePlan(input: UpgradePlanInput): UpgradePlan {
   }
 
   const databasePath = `${DATA_DIR}/${cluster.spec.databaseName ?? 'mydb.fdb'}`;
-  const declarative = declarativeDatabases(input.databases, name);
+  // the replicated declarative databases (by file): a replica discards its copies, as its database
+  const replicatedFiles = new Set(
+    replication ? [...(cluster.status?.replicatedDatabases ?? []), ...declarativeDatabases(input.databases, name).map((d) => fileOf(d.path))] : [],
+  );
+  const label = (path: string) => (path === databasePath ? 'database' : path === SECURITY_DB ? 'security' : fileOf(path));
+  // the cluster database first, the security database last
+  const order = (path: string) => (path === databasePath ? 0 : path === SECURITY_DB ? 2 : 1);
   const rows = [['INSTANCE', 'ROLE', 'CONVERTS', 'NEEDS', 'FREE', '']];
   let longest = 0;
-  let databaseBytes: number | undefined;
-  const reported = new Set<string>();
+  let seedBytes: number | undefined;
   for (const volume of volumes) {
     const role = !replication ? 'standalone' : volume.pod === primary ? 'primary' : 'replica';
-    const converted = role === 'replica' ? [['security', SECURITY_DB]] : [['database', databasePath], ['security', SECURITY_DB]];
     if (volume.error) {
-      rows.push([volume.pod, role, converted.map(([n]) => n).join(', '), '?', '?', `not measured: ${volume.error}`]);
+      rows.push([volume.pod, role, role === 'replica' ? 'security, other files' : 'database, security, other files', '?', '?', `not measured: ${volume.error}`]);
       warnings.push(`${volume.pod} could not be measured (${volume.error}): check its free space by hand`);
       continue;
     }
-    const sizes = converted.map(([n, path]) => [n, volume.files[path] ?? 0] as const);
-    const bytes = sizes.reduce((sum, [, size]) => sum + size, 0);
-    if (role !== 'replica') databaseBytes = Math.max(databaseBytes ?? 0, volume.files[databasePath] ?? 0);
+    // what major-upgrade.sh converts: the security database and every database file in the data
+    // directory, but on a replica its database and its copies of the replicated ones (discarded)
+    const files = Object.entries(volume.files)
+      .filter(([path, size]) => path === SECURITY_DB || (isDataFile(path) && size >= 1024))
+      .sort(([a], [b]) => order(a) - order(b) || a.localeCompare(b));
+    const discarded = (path: string) => role === 'replica' && (path === databasePath || replicatedFiles.has(fileOf(path)));
+    const converted = files.filter(([path]) => !discarded(path));
+    const bytes = converted.reduce((sum, [, size]) => sum + size, 0);
+    if (role === 'primary') {
+      seedBytes = files.filter(([path]) => path === databasePath || replicatedFiles.has(fileOf(path))).reduce((sum, [, size]) => sum + size, 0);
+    }
     // the gbak backup and the new file, besides the old file (kept): a backup is at most the database's size
     const needs = 2 * bytes;
     const enough = (volume.free ?? 0) >= needs;
     rows.push([
       volume.pod,
       role,
-      sizes.map(([n, size]) => `${n} ${formatBytes(size)}`).join(', '),
+      converted.map(([path, size]) => `${label(path)} ${formatBytes(size)}`).join(', '),
       formatBytes(needs),
       formatBytes(volume.free ?? 0),
       enough ? 'ok' : 'NOT ENOUGH',
@@ -355,23 +377,7 @@ export function upgradePlan(input: UpgradePlanInput): UpgradePlan {
     if (volume.leftover) {
       warnings.push(`${volume.pod} keeps ${formatBytes(volume.leftover)} in ${UPGRADE_WORK_DIR} from an earlier upgrade: delete what is verified to free it`);
     }
-    for (const d of declarative) {
-      const size = volume.files[d.path];
-      if (size !== undefined && !reported.has(d.name)) {
-        reported.add(d.name);
-        blockers.push(
-          `FirebirdDatabase ${d.name} (${d.path}, ${formatBytes(size)} on ${volume.pod}) is not converted by the major upgrade: Firebird ${check.to.version} ` +
-            `cannot open it afterwards. Back it up with gbak and delete the FirebirdDatabase first (restore it after the upgrade), or keep ${from}`,
-        );
-      }
-    }
     longest = Math.max(longest, (2 * bytes) / rate.bytesPerSecond);
-  }
-  // a declarative database no instance reported (none measured): named all the same
-  for (const d of declarative) {
-    if (!reported.has(d.name)) {
-      blockers.push(`FirebirdDatabase ${d.name} (${d.path}) is not converted by the major upgrade: back it up and delete it first, or keep ${from}`);
-    }
   }
   lines.push('', 'Volumes (the old files stay in .major-upgrade until deleted):', table(rows), '');
   field('Offline', `about ${formatDuration(STOP_START_SECONDS + longest)}: the conversion at ${rate.source}, plus the instances stopping and starting`);
@@ -379,7 +385,11 @@ export function upgradePlan(input: UpgradePlanInput): UpgradePlan {
     const replicas = volumes.filter((v) => v.pod !== primary).map((v) => v.pod);
     field(
       'Replication',
-      `${primary ?? `${name}-0`}'s database is converted${replicas.length ? `; ${replicas.join(', ')} discard theirs and are seeded again from it${databaseBytes !== undefined ? ` (${formatBytes(databaseBytes)} each)` : ''} once the primary runs ${to}` : ''}`,
+      `${primary ?? `${name}-0`}'s database${replicatedFiles.size ? ` and the replicated ${[...replicatedFiles].sort().join(', ')} are` : ' is'} converted` +
+        (replicas.length
+          ? `; ${replicas.join(', ')} ${replicas.length === 1 ? 'discards its copies and is' : 'discard their copies and are'} seeded again from it` +
+            `${seedBytes !== undefined ? ` (${formatBytes(seedBytes)} each)` : ''} once the primary runs ${to}`
+          : ''),
     );
   }
   field('Afterwards', 'take a new base backup: archived journal segments and physical backups from before the upgrade cannot be replayed onto the new on-disk structure');

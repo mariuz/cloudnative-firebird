@@ -15,7 +15,7 @@ import { nextCronTime } from '../utils/cron';
 import { formatEvents, listYaml, operatorLogLines, podContainers, sanitize } from './report';
 import { BENCH_TABLE, buildBenchJob } from './bench';
 import { RECONCILIATION_LOOP_ANNOTATION, reconciliationPaused } from '../utils/suspension';
-import { checkImages, declarativeDatabases, conversionRate, measureVolumes, SECURITY_DB, upgradePlan } from './upgrade';
+import { checkImages, conversionRate, measureVolumes, SECURITY_DB, upgradePlan } from './upgrade';
 
 /**
  * kubectl-firebird, the kubectl plugin (CloudNativePG's kubectl cnpg): status of a cluster and the
@@ -24,7 +24,7 @@ import { checkImages, declarativeDatabases, conversionRate, measureVolumes, SECU
  * and routing): the operator's constants it writes are repeated here and checked by the tests.
  */
 
-export const PLUGIN_VERSION = '0.204.0';
+export const PLUGIN_VERSION = '0.205.0';
 
 export const TARGET_PRIMARY_ANNOTATION = `${API_GROUP}/targetPrimary`;
 export const FENCED_INSTANCES_ANNOTATION = `${API_GROUP}/fencedInstances`;
@@ -962,7 +962,8 @@ export async function run(argv: string[], api: PluginApi, io: PluginIo, defaultN
           api.listScheduledBackups(namespace).catch(() => [] as FirebirdScheduledBackup[]),
         ]);
         const check = await checkImages(api, io, cluster, from, to, timeout);
-        const files = [`/var/lib/firebird/data/${cluster.spec.databaseName ?? 'mydb.fdb'}`, SECURITY_DB, ...declarativeDatabases(databases, name).map((d) => d.path)];
+        // the cluster and security databases; the measuring script adds every other data file
+        const files = [`/var/lib/firebird/data/${cluster.spec.databaseName ?? 'mydb.fdb'}`, SECURITY_DB];
         const upgrading = !('error' in check) && Number(check.to.ods.split('.')[0]) > Number(check.from.ods.split('.')[0]);
         const plan = upgradePlan({
           cluster,
