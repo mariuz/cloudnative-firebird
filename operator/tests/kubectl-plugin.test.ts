@@ -75,6 +75,8 @@ describe('kubectl firebird', () => {
       createBackup: vi.fn().mockResolvedValue(undefined),
       createRestore: vi.fn().mockResolvedValue(undefined),
       createJob: vi.fn().mockResolvedValue(undefined),
+      deleteJob: vi.fn().mockResolvedValue(undefined),
+      getImageCatalog: vi.fn().mockRejectedValue(Object.assign(new Error('x'), { code: 404 })),
       serverVersion: vi.fn().mockResolvedValue('v1.34.1'),
       listDeployments: vi.fn().mockResolvedValue([
         { metadata: { name: 'cloudnative-firebird-operator' }, spec: { replicas: 2, template: { spec: { containers: [{ image: `ghcr.io/mariuz/cloudnative-firebird:${PLUGIN_VERSION}` }] } } }, status: { readyReplicas: 2 } },
@@ -108,6 +110,8 @@ describe('kubectl firebird', () => {
         files.set(path, content);
         return Promise.resolve();
       },
+      capture: () => Promise.resolve({ code: 1, stdout: '', stderr: 'not in these tests' }),
+      sleep: () => Promise.resolve(),
     };
   });
 

@@ -1,10 +1,21 @@
 import { CoreV1Event, dumpYaml, V1Deployment, V1Job, V1PersistentVolumeClaim, V1Pod, V1Service, V1StatefulSet } from '@kubernetes/client-node';
-import { API_GROUP, API_VERSION, RECONCILIATION_DISABLED_ANNOTATION, FirebirdBackup, FirebirdCluster, FirebirdDatabase, FirebirdRestore, FirebirdScheduledBackup } from '../types';
+import {
+  API_GROUP,
+  API_VERSION,
+  RECONCILIATION_DISABLED_ANNOTATION,
+  FirebirdBackup,
+  FirebirdCluster,
+  FirebirdDatabase,
+  FirebirdImageCatalog,
+  FirebirdRestore,
+  FirebirdScheduledBackup,
+} from '../types';
 import { isPodReady, ROLE_LABEL } from '../utils/routing';
 import { nextCronTime } from '../utils/cron';
 import { formatEvents, listYaml, operatorLogLines, podContainers, sanitize } from './report';
 import { BENCH_TABLE, buildBenchJob } from './bench';
 import { RECONCILIATION_LOOP_ANNOTATION, reconciliationPaused } from '../utils/suspension';
+import { checkImages, declarativeDatabases, conversionRate, measureVolumes, SECURITY_DB, upgradePlan } from './upgrade';
 
 /**
  * kubectl-firebird, the kubectl plugin (CloudNativePG's kubectl cnpg): status of a cluster and the
@@ -13,7 +24,7 @@ import { RECONCILIATION_LOOP_ANNOTATION, reconciliationPaused } from '../utils/s
  * and routing): the operator's constants it writes are repeated here and checked by the tests.
  */
 
-export const PLUGIN_VERSION = '0.203.0';
+export const PLUGIN_VERSION = '0.204.0';
 
 export const TARGET_PRIMARY_ANNOTATION = `${API_GROUP}/targetPrimary`;
 export const FENCED_INSTANCES_ANNOTATION = `${API_GROUP}/fencedInstances`;
@@ -43,6 +54,10 @@ export interface PluginApi {
   createBackup(namespace: string, body: FirebirdBackup): Promise<void>;
   createRestore(namespace: string, body: FirebirdRestore): Promise<void>;
   createJob(namespace: string, body: V1Job): Promise<void>;
+  /** upgrade: the dry run's image check Job, once read */
+  deleteJob(namespace: string, name: string): Promise<void>;
+  /** upgrade: a FirebirdImageCatalog (namespaced) or FirebirdClusterImageCatalog */
+  getImageCatalog(kind: string, namespace: string, name: string): Promise<FirebirdImageCatalog>;
   /** version: the operator's Deployments */
   listDeployments(namespace: string, labelSelector: string): Promise<V1Deployment[]>;
   /** report: the Kubernetes server's version (gitVersion) */
@@ -66,6 +81,9 @@ export interface PluginIo {
   /** Creates a directory (an error if it exists) */
   makeDir(path: string): Promise<void>;
   writeFile(path: string, content: string): Promise<void>;
+  /** Runs kubectl with these arguments and returns what it printed (upgrade: measuring the volumes) */
+  capture(args: string[]): Promise<{ code: number; stdout: string; stderr: string }>;
+  sleep(ms: number): Promise<void>;
 }
 
 export class UsageError extends Error {}
@@ -106,6 +124,12 @@ Commands:
                                             the logs of every instance (or one), each line prefixed with its pod
   destroy <cluster> <instance>              delete a replica's pod and volume: the operator re-creates it
                                             and seeds it again from the primary
+  upgrade <cluster> --image ref | --major n [--apply] [--rate MiB/s] [--timeout s]
+                                            dry run of a Firebird version change (spec.imageName, or the
+                                            image catalog's major): the images' versions and on-disk
+                                            structure, what a major upgrade converts, the free space each
+                                            volume needs, the time offline and what would hold or stop it;
+                                            --apply then makes the change, unless something stops it
   report <cluster> [--output dir] [--operator-namespace ns] [--no-logs]
                                             a support bundle: the cluster's resources, status, events,
                                             instance logs and the operator's log lines about it
@@ -120,8 +144,8 @@ interface Parsed {
   rest: string[];
 }
 
-const VALUE_FLAGS = new Set(['namespace', 'context', 'type', 'level', 'name', 'snapshot-class', 'instance', 'container', 'tail', 'output', 'operator-namespace', 'database', 'target', 'clients', 'transactions']);
-const BOOLEAN_FLAGS = new Set(['replica', 'help', 'follow', 'no-logs', 'keep', 'no-reuse-pvc', 'verify', 'no-verify', 'force']);
+const VALUE_FLAGS = new Set(['namespace', 'context', 'type', 'level', 'name', 'snapshot-class', 'instance', 'container', 'tail', 'output', 'operator-namespace', 'database', 'target', 'clients', 'transactions', 'image', 'major', 'rate', 'timeout']);
+const BOOLEAN_FLAGS = new Set(['replica', 'help', 'follow', 'no-logs', 'keep', 'no-reuse-pvc', 'verify', 'no-verify', 'force', 'apply']);
 const SHORT: Record<string, string> = { n: 'namespace', f: 'follow', o: 'output' };
 
 export function parseArgs(argv: string[]): Parsed {
@@ -874,6 +898,101 @@ export async function run(argv: string[], api: PluginApi, io: PluginIo, defaultN
         if (!pods.some((p) => p.metadata?.name === target)) throw new UsageError(`${target} has no pod: there is nothing to destroy`);
         await api.patchPod(namespace, target, { metadata: { annotations: { [RESEED_ANNOTATION]: RESEED_VOLUME } } });
         io.out(`${target} destroyed: the operator deletes its pod and volume and seeds a new one from the primary (kubectl firebird status ${name} follows it)`);
+        return 0;
+      }
+
+      case 'upgrade': {
+        const usage = 'upgrade <cluster> --image ref | --major n [--apply] [--rate MiB/s] [--timeout s]';
+        const [name] = need(parsed, 1, usage);
+        const cluster = await api.getCluster(namespace, name);
+        const image = parsed.flags.get('image') as string | undefined;
+        const majorFlag = parsed.flags.get('major') as string | undefined;
+        const number = (flag: string, raw: string | undefined, max: number) => {
+          if (raw === undefined) return undefined;
+          if (!/^\d+(\.\d+)?$/.test(raw) || Number(raw) <= 0 || Number(raw) > max) throw new UsageError(`--${flag} must be a number above 0, up to ${max}, got ${raw}`);
+          return Number(raw);
+        };
+        const rateMiB = number('rate', parsed.flags.get('rate') as string | undefined, 100000);
+        const timeout = number('timeout', parsed.flags.get('timeout') as string | undefined, 3600) ?? 300;
+
+        // the target image, and the spec change that names it
+        const catalog = cluster.spec.imageCatalogRef;
+        let to: string;
+        let change: string;
+        let patch: object;
+        if (catalog) {
+          if (image || !majorFlag) {
+            throw new UsageError(`cluster ${name} takes its image from ${catalog.kind ?? 'FirebirdImageCatalog'} ${catalog.name}: give --major (or edit the catalog's entry for Firebird ${catalog.major})`);
+          }
+          if (!/^\d+$/.test(majorFlag)) throw new UsageError(`--major must be a Firebird major version, got ${majorFlag}`);
+          const major = Number(majorFlag);
+          const kind = catalog.kind ?? 'FirebirdImageCatalog';
+          const found = await api.getImageCatalog(kind, namespace, catalog.name);
+          const entry = (found.spec?.images ?? []).find((i) => i.major === major);
+          if (!entry) throw new UsageError(`${kind} ${catalog.name} has no image for Firebird ${major}`);
+          to = entry.image;
+          change = `spec.imageCatalogRef.major: ${catalog.major} -> ${major} (${kind} ${catalog.name}: ${to})`;
+          patch = { spec: { imageCatalogRef: { major } } };
+        } else {
+          if (majorFlag || !image) throw new UsageError(`cluster ${name} names its image: give --image (--major is for clusters with spec.imageCatalogRef)`);
+          if (/\s/.test(image)) throw new UsageError(`--image must be an image reference, got ${image}`);
+          to = image;
+          change = `spec.imageName: ${cluster.spec.imageName ?? '(the operator default)'} -> ${to}`;
+          patch = { spec: { imageName: to } };
+        }
+
+        // what the instances run: the StatefulSet's image, as the operator compares it
+        let from: string | undefined;
+        try {
+          const statefulSet = await api.getStatefulSet(namespace, name);
+          from = statefulSet.spec?.template?.spec?.containers?.find((c) => c.name === 'firebird')?.image;
+        } catch {
+          // not created yet
+        }
+        from = from ?? cluster.status?.image ?? cluster.spec.imageName;
+        if (!from) throw new UsageError(`cluster ${name} has no instances yet: change its image directly`);
+        if (from === to) {
+          io.out(`cluster ${name} already runs ${to}: nothing to change`);
+          return 0;
+        }
+
+        const pods = await api.listPods(namespace, `${CLUSTER_LABEL}=${name},app.kubernetes.io/component=database`);
+        const [databases, scheduled] = await Promise.all([
+          api.listDatabases(namespace).catch(() => [] as FirebirdDatabase[]),
+          api.listScheduledBackups(namespace).catch(() => [] as FirebirdScheduledBackup[]),
+        ]);
+        const check = await checkImages(api, io, cluster, from, to, timeout);
+        const files = [`/var/lib/firebird/data/${cluster.spec.databaseName ?? 'mydb.fdb'}`, SECURITY_DB, ...declarativeDatabases(databases, name).map((d) => d.path)];
+        const upgrading = !('error' in check) && Number(check.to.ods.split('.')[0]) > Number(check.from.ods.split('.')[0]);
+        const plan = upgradePlan({
+          cluster,
+          from,
+          to,
+          change,
+          check,
+          primary: cluster.spec.replication?.enabled ? primaryOf(cluster, pods) : undefined,
+          volumes: upgrading ? await measureVolumes(io, cluster, pods, files, context) : [],
+          databases,
+          rate: conversionRate(scheduled, name, rateMiB),
+          paused: reconciliationPaused(cluster),
+        });
+        for (const line of plan.lines) io.out(line);
+        if (plan.warnings.length > 0) io.out(['', 'Warnings:', ...plan.warnings.map((w) => `  - ${w}`)].join('\n'));
+        if (plan.blockers.length > 0) io.out(['', 'Blocking:', ...plan.blockers.map((b) => `  - ${b}`)].join('\n'));
+        if (!parsed.flags.has('apply')) {
+          io.out('');
+          io.out(plan.blockers.length > 0 ? 'Not ready: resolve what is blocking first.' : `Dry run only: --apply makes the change (kubectl firebird upgrade ${name} ${catalog ? `--major ${majorFlag}` : `--image ${to}`} --apply).`);
+          return plan.blockers.length > 0 ? 1 : 0;
+        }
+        if (plan.blockers.length > 0) {
+          io.err('error: not applied: resolve what is blocking first');
+          return 1;
+        }
+        await api.patchCluster(namespace, name, patch);
+        io.out('');
+        io.out(
+          `Applied (${change}): the operator checks the image again and ${plan.kind === 'Upgrade' ? 'starts the major upgrade' : 'rolls it out'}; kubectl firebird status ${name} follows it.`,
+        );
         return 0;
       }
 

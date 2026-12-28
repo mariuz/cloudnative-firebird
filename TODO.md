@@ -186,13 +186,16 @@ changes in v0.195.0 and added the first six below:
   operator Deployment for its own, from the cluster's `env` / `envFrom` (or a field of its own) for
   the instances', where the agent would tail the server's log files and ship them as structured
   records. Records a collector cannot take in time are dropped; stdout stays as it is.
-- [ ] **`kubectl firebird upgrade`: a major upgrade's dry run**: before `imageName` moves to
-  another Firebird major version, check what the operator's major upgrade (backup and restore with
-  the new image) will need and say it: the image's version and ODS against the instances' (the
-  image check Job the operator already runs), the free space for the backup and the restored
-  database on each volume, replication and the declarative databases it will convert, an
-  estimate of the time the cluster is offline (from the database size), and what the
-  `FirebirdImageCatalog` or `imageName` change would be. `--apply` then makes the change.
+- [x] **`kubectl firebird upgrade`: a major upgrade's dry run** (v0.204.0): the images' versions
+  and ODS (a check Job of the plugin's own), what each volume converts and the free space it needs,
+  the time offline (from the database size and the restore drills' speed), the replicas seeded
+  again and the spec change; blocks on missing space, a failed or refused check, an upgrade under
+  way and declarative databases; `--apply` then makes the change.
+- [ ] **Convert the declarative databases in a major upgrade**: `major-upgrade.sh` converts the
+  cluster database and the security database only, so a `FirebirdDatabase`'s file stays in the
+  old ODS, which the new major version cannot open (found by the dry run above, which blocks on
+  it). Convert each one on the volumes that hold it (back up with the old image, restore with the
+  new one, the old file kept), with the operator listing them to the conversion Job.
 
 - [x] **Server-side encryption for S3** (CloudNativePG #11775, v0.151.0): `encryption`
   (`AES256` or `aws:kms` with `kmsKeyId`) and `sseCustomerKey` (SSE-C, the key from a Secret) in
