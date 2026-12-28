@@ -1,5 +1,6 @@
 import { recordBackupOutcome, recordRestoreDrill } from '../utils/metrics';
 import { objectStoreOf } from '../utils/object-store';
+import { objectStoreOverrideFindings, objectStoreOverrideMessage, objectStoreOverridePolicy, ObjectStoreOverridePolicy } from '../utils/object-store-overrides';
 import { withInheritedMetadata } from '../utils/pod-settings';
 import { clusterStoppedReason } from '../utils/major-upgrade';
 import { replicaClusterFollowing } from '../utils/replica-cluster';
@@ -236,6 +237,28 @@ export class FirebirdBackupController {
     }
   }
 
+  /**
+   * The stores a backup, a schedule or a restore names itself off the cluster's, with Secrets not
+   * labelled for it (object-store-overrides.ts): undefined when there are none
+   */
+  private async objectStoreOverride(
+    spec: unknown,
+    cluster: FirebirdCluster,
+    namespace: string,
+  ): Promise<{ policy: ObjectStoreOverridePolicy; message: string } | undefined> {
+    const findings = await objectStoreOverrideFindings(spec, cluster, async (name) => {
+      try {
+        return await this.coreApi.readNamespacedSecret({ name, namespace });
+      } catch (err) {
+        if (isNotFound(err)) return undefined;
+        throw err;
+      }
+    });
+    if (!findings.length) return undefined;
+    const policy = objectStoreOverridePolicy();
+    return { policy, message: objectStoreOverrideMessage(findings, policy) };
+  }
+
   /** Reads a Job, or returns undefined when it does not exist */
   private async readJob(name: string, namespace: string): Promise<V1Job | undefined> {
     try {
@@ -308,6 +331,9 @@ export class FirebirdBackupController {
           });
           return;
         }
+        const override = await this.objectStoreOverride(backup.spec, cluster, namespace);
+        if (override?.policy === 'refuse') throw new ValidationError(override.message);
+        if (override) await this.event(backup, 'FirebirdBackup', 'Warning', EventReason.ObjectStoreOverride, override.message);
         const instance = await this.backupInstance(cluster, backup.spec);
         const desired = buildBackupJob(backup, cluster, instance, instance !== (await this.primaryPod(cluster)), database?.file);
         log.info({ jobName }, 'Creating backup Job');
@@ -397,11 +423,20 @@ export class FirebirdBackupController {
       return;
     }
     const cluster = await this.getCluster(namespace, scheduledBackup.spec.clusterName);
+    // a store of its own off the cluster's: warned about once (as it changes), or the schedule
+    // and its drills suspended while OBJECT_STORE_OVERRIDES=refuse
+    const override = await this.objectStoreOverride(scheduledBackup.spec, cluster, namespace);
+    if (override && override.message !== scheduledBackup.status?.objectStoreOverride) {
+      await this.event(scheduledBackup, 'FirebirdScheduledBackup', 'Warning', EventReason.ObjectStoreOverride,
+        override.policy === 'refuse' ? `${override.message}: the schedule is suspended until it is allowed` : override.message);
+    }
+    const effective: FirebirdScheduledBackup =
+      override?.policy === 'refuse' ? { ...scheduledBackup, spec: { ...scheduledBackup.spec, suspend: true } } : scheduledBackup;
     const instance = await this.backupInstance(cluster, scheduledBackup.spec);
     // a database not created yet: its first runs fail until it is
     const database = await this.backupDatabase(namespace, scheduledBackup.spec);
     const desired = withTemplateHash(withInheritedMetadata(cluster, buildScheduledBackupCronJob(
-      scheduledBackup,
+      effective,
       cluster,
       instance,
       instance !== (await this.primaryPod(cluster)),
@@ -423,8 +458,9 @@ export class FirebirdBackupController {
     }
 
     const iso = (d?: Date | string) => (d ? new Date(d).toISOString() : undefined);
-    const restoreDrill = await this.reconcileRestoreDrill(scheduledBackup, cluster, log);
+    const restoreDrill = await this.reconcileRestoreDrill(effective, cluster, log);
     await this.updateScheduledBackupStatus(scheduledBackup, {
+      objectStoreOverride: override?.message,
       cronJobName: cronName,
       lastScheduleTime: iso(current.status?.lastScheduleTime),
       lastSuccessfulTime: iso(current.status?.lastSuccessfulTime),
@@ -931,6 +967,9 @@ export class FirebirdBackupController {
         if ((await restoreTargetExists(cluster, primary, password, target, this.segment)) === true) {
           throw new ValidationError(existingTargetMessage(target, primary));
         }
+        const override = await this.objectStoreOverride(restore.spec, cluster, namespace);
+        if (override?.policy === 'refuse') throw new ValidationError(override.message);
+        if (override) await this.event(restore, 'FirebirdRestore', 'Warning', EventReason.ObjectStoreOverride, override.message);
         const desired = buildRestoreJob(restore, cluster, source, primary);
         log.info({ jobName }, 'Creating restore Job');
         job = await this.batchApi.createNamespacedJob({ namespace, body: withInheritedMetadata(cluster, desired) });

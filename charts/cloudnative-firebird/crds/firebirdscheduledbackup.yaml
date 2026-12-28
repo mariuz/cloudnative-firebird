@@ -284,6 +284,9 @@ spec:
                   description: The next scheduled time (UTC); unset while the schedule is suspended
                   type: string
                   format: date-time
+                objectStoreOverride:
+                  description: Why the schedule's own object store is off the cluster's stores (OBJECT_STORE_OVERRIDES); unset when it is allowed
+                  type: string
                 restoreDrill:
                   description: The restore drills of spec.restoreDrill
                   type: object

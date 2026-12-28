@@ -348,6 +348,11 @@ export interface FirebirdScheduledBackupStatus {
   nextScheduleTime?: string;
   /** Restore drills (spec.restoreDrill) */
   restoreDrill?: RestoreDrillStatus;
+  /**
+   * Why the schedule's own object store is off the cluster's stores (OBJECT_STORE_OVERRIDES,
+   * since v0.206.0): unset when it is allowed
+   */
+  objectStoreOverride?: string;
 }
 
 /**

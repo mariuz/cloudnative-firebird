@@ -4,7 +4,7 @@ Inspired by [cloudnative-pg](https://github.com/cloudnative-pg/cloudnative-pg), 
 
 This document outlines the feature roadmap for upcoming releases, categorized by core operational domain.
 
-> **Status note (v0.205.0):** every item below is done; open work is in [TODO.md](TODO.md).
+> **Status note (v0.206.0):** every item below is done; open work is in [TODO.md](TODO.md).
 > Journal replication (still experimental, see TODO.md) works against the official
 > `firebirdsql/firebird` image (Firebird 4, 5 and the 6 snapshot). It covers replica re-seeding,
 > lag metrics, planned switchover, automatic failover with a primary Lease, and rolling updates with
@@ -203,6 +203,12 @@ This document outlines the feature roadmap for upcoming releases, categorized by
     - the init script's and the in-place promotion's order;
     - the controller: a diverged replica and a diverged declarative database re-seeded with the event, status and metrics, and an annotated one left alone.
   - The kind CI checks the failover's timeline (the root, then the promoted pod's) and that the replicas take it. A replica whose history is set to another lineage stops, and is re-seeded with the event and counter. It then follows the primary on its timeline.
+- [x] **Object stores a backup or restore names itself need an opt-in** *(v0.206.0)*
+  - A `FirebirdBackup`, `FirebirdScheduledBackup` or `FirebirdRestore` with its own `s3`, `azureBlob` or `gcs` (or a restore's `pointInTime.journal*`) sent the backup, and an Azure SAS token, an SSE-C key or a GCS access token from the Secrets it named, to the endpoint it named, with the cluster's service account, whoever wrote it (CloudNativePG #12010; documented since v0.195.0, README "Write Access for Users").
+  - Such an override stays allowed on the cluster's own stores: an endpoint the cluster's spec uses for a store of the same kind (its backups, journal archive, replica source or bootstrap; without `endpoint`, AWS, the storage account's Blob endpoint or Google's API), with Secrets those stores name too. The bucket, container and prefix are free. Anything else needs the label `firebird.cloudnative-firebird.io/object-store-override: allowed` on each Secret it names; an override off the cluster's endpoints that names no Secret, whose requests would carry the pods' own credentials, has no opt-in.
+  - `OBJECT_STORE_OVERRIDES` on the operator (chart value `objectStoreOverrides`): `warn`, the default in this release, admits the resource with a webhook warning and runs it with an `ObjectStoreOverride` warning event (a schedule also shows the reason in `status.objectStoreOverride`). `refuse` denies it in the webhook; the operator fails a backup or restore, and suspends a schedule's CronJob and its restore drills until it is allowed. A later release makes `refuse` the default.
+  - Tested by unit tests of the rule, the webhook and the controller, and in the kind CI: a backup to another endpoint is admitted with the warning, then without it once its Secret is labelled.
+
 - [x] **A major upgrade converts the declarative databases** *(v0.205.0)*
   - `major-upgrade.sh` converted the cluster database and the security database only, so a `FirebirdDatabase`'s file (or a file a `FirebirdRestore` wrote) stayed in the old on-disk structure, which the new major version cannot open. The v0.204.0 dry run found it and blocked on it.
   - Every other database file directly in the data directory (`*.fdb`, at least a header page) is now converted as `data-<file>` on the primary and on every instance without replication: backed up with the old image, restored with the new one, the old file kept as `.major-upgrade/data-<file>.ods<old>.fdb`.

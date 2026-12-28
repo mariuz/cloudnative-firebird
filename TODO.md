@@ -142,14 +142,12 @@ of 2026-10-28 (to `036d116`) and 2026-11-01 (to `4383dbf`) added nothing open; t
 `a11083b`) added nothing open; the one of 2026-12-03 (to `9ec88ff`, 1.31.0-rc1) adopted seven
 changes in v0.195.0 and added the first six below:
 
-- [ ] **Restrict the object stores a backup or restore names itself** (CloudNativePG #12010,
-  documented in v0.195.0, README "Write Access for Users"): a `FirebirdBackup`,
-  `FirebirdScheduledBackup` or `FirebirdRestore` with its own `s3`, `azureBlob` or `gcs` sends the
-  backup, and an Azure SAS token, an SSE-C key or a GCS access token from the Secrets it names, to
-  the `endpoint` it names. Options: refuse an override whose endpoint or Secrets differ from the
-  cluster's own store unless the Secret carries an opt-in label; make a `FirebirdUser`'s status
-  say the same for a missing Secret and a missing key. Existing resources would need a
-  deprecation window.
+- [x] **Restrict the object stores a backup or restore names itself** (CloudNativePG #12010,
+  v0.206.0): an override off the cluster's own stores (another endpoint, or Secrets the cluster's
+  stores do not name) needs the label `firebird.cloudnative-firebird.io/object-store-override:
+  allowed` on its Secrets. `OBJECT_STORE_OVERRIDES` is `warn` for now (webhook warnings,
+  `ObjectStoreOverride` events, a schedule's `status.objectStoreOverride`) or `refuse`.
+- [ ] **Make `OBJECT_STORE_OVERRIDES=refuse` the default** after the v0.206.0 deprecation window.
 - [x] **A liveness probe that sees a wedged server and hung sidecars** (CloudNativePG #11358,
   v0.196.0): the server's liveness is a round trip to its service manager (any answer of the
   server, a refusal included, is alive), and the segment server's sidecar answers `HEALTH` to

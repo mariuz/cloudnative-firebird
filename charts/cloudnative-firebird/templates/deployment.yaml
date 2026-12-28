@@ -75,6 +75,10 @@ spec:
             - name: SEGMENT_TLS_REQUIRED
               value: "true"
             {{- end }}
+            {{- with .Values.objectStoreOverrides }}
+            - name: OBJECT_STORE_OVERRIDES
+              value: {{ . | quote }}
+            {{- end }}
             - name: PRIMARY_LEASE_DEFAULT
               value: {{ .Values.primaryLease.default | quote }}
             {{- with .Values.primaryLease.migrate }}
