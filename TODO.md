@@ -190,12 +190,11 @@ changes in v0.195.0 and added the first six below:
   and ODS (a check Job of the plugin's own), what each volume converts and the free space it needs,
   the time offline (from the database size and the restore drills' speed), the replicas seeded
   again and the spec change; blocks on missing space, a failed or refused check, an upgrade under
-  way and declarative databases; `--apply` then makes the change.
-- [ ] **Convert the declarative databases in a major upgrade**: `major-upgrade.sh` converts the
-  cluster database and the security database only, so a `FirebirdDatabase`'s file stays in the
-  old ODS, which the new major version cannot open (found by the dry run above, which blocks on
-  it). Convert each one on the volumes that hold it (back up with the old image, restore with the
-  new one, the old file kept), with the operator listing them to the conversion Job.
+  way (and, until v0.205.0 converted them, declarative databases); `--apply` then makes the change.
+- [x] **Convert the declarative databases in a major upgrade** (v0.205.0): every database file
+  in the data directory is converted (declarative databases, restored files); a replicated
+  declarative database carries its sequence on the primary, and the replicas' copies are seeded
+  again.
 
 - [x] **Server-side encryption for S3** (CloudNativePG #11775, v0.151.0): `encryption`
   (`AES256` or `aws:kms` with `kmsKeyId`) and `sseCustomerKey` (SSE-C, the key from a Secret) in

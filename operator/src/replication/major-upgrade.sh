@@ -11,10 +11,14 @@
 #   databases). Its replication sequence carries over, so journal segment names continue after
 #   the old ones; the replication state and the offline bootstrap seed (old ODS) are discarded:
 #   the primary's init container writes a new seed when it starts.
-# - a replica's database is discarded with its replication state: it is seeded again from the
-#   converted primary when it starts.
+# - every other database file in the data directory (*.fdb: the declarative databases, files a
+#   FirebirdRestore wrote) on the primary and on every instance without replication, as
+#   data-<file>; a replicated declarative database also carries its replication sequence, and
+#   its replication tree (replication/databases/<file>) is discarded like the database's.
+# - a replica's database, and its copies of the replicated declarative databases, are discarded
+#   with their replication state: they are seeded again from the converted primary.
 # Each converted database replaces the old one only once it is complete; the old file is kept as
-# $WORK_DIR/<name>.ods<old>.fdb. Every step can be repeated: an interrupted run resumes.
+# $W/<name>.ods<old>.fdb. Every step can be repeated: an interrupted run resumes.
 #
 # Environment: MODE (backup|restore), ROLE (primary|replica|standalone), TARGET_ODS (major ODS of
 # the new image), DATABASE_PATH, SECURITY_DB, DATA_DIR; with replication REPLICATION_DIR,
@@ -24,10 +28,20 @@ W="$DATA_DIR/.major-upgrade"
 own() { [ "$(id -u)" -ne 0 ] || chown "$@"; }
 # major ODS from the header page (u16 at 18, without the 0x8000 flag): readable by any engine
 ods_of() { v=$(od -An -tu2 -j18 -N2 "$1" | tr -d ' '); echo $((v & 32767)); }
+# a replicated declarative database: a tree of its own beside the cluster database's
+replicated() { [ -n "${REPLICATION_DIR:-}" ] && [ -d "$REPLICATION_DIR/databases/$1" ]; }
 # "<name> <path>" of the databases this instance converts
 databases() {
   echo "security $SECURITY_DB"
   [ "$ROLE" = replica ] || echo "database $DATABASE_PATH"
+  for f in "$DATA_DIR"/*.fdb; do
+    # a database file (at least its header page); the cluster database is listed above
+    [ -f "$f" ] && [ "$f" != "$DATABASE_PATH" ] && [ "$(wc -c < "$f")" -ge 1024 ] || continue
+    file=$(basename "$f")
+    # a replica's copy of a replicated database is discarded below, not converted
+    if [ "$ROLE" = replica ] && replicated "$file"; then continue; fi
+    echo "data-${file%.fdb} $f"
+  done
 }
 mkdir -p "$W"
 own firebird:firebird "$W"
@@ -39,7 +53,7 @@ backup)
     echo "backing up $path (ODS $(ods_of "$path"))"
     rm -f "$W/$name.fbk.tmp"
     gbak -b -g "$path" "$W/$name.fbk.tmp"
-    if [ "$name" = database ] && [ "$ROLE" = primary ]; then
+    if [ "$ROLE" = primary ] && { [ "$name" = database ] || replicated "$(basename "$path")"; }; then
       # gstat omits "Replication sequence" while it is 0
       seq=$(gstat -h "$path" | sed -n 's/^[[:space:]]*Replication sequence:[[:space:]]*\([0-9]*\).*/\1/p')
       echo "${seq:-0}" > "$W/$name.seq"
@@ -48,6 +62,14 @@ backup)
   done
   ;;
 restore)
+  # resume: a converted data file whose old file was already moved aside (no longer listed)
+  for w in "$W"/data-*.fdb; do
+    [ -f "$w" ] || continue
+    name=$(basename "$w" .fdb)
+    case "$name" in *.ods[0-9]*) continue ;; esac
+    path="$DATA_DIR/${name#data-}.fdb"
+    if [ ! -f "$path" ]; then mv "$w" "$path"; echo "$path converted"; fi
+  done
   databases | while read -r name path; do
     # resume: the converted database waits for the old one to be moved aside
     if [ ! -f "$path" ] && [ -f "$W/$name.fdb" ]; then mv "$W/$name.fdb" "$path"; echo "$path converted"; continue; fi
@@ -78,6 +100,15 @@ restore)
           rm -f "$STATE_FILE" "$REPLICATION_DIR/bootstrap-seed.fdb" "$REPLICATION_DIR/bootstrap-seed.seq"
           echo "replication state of the old database discarded"
         fi
+        # each replicated declarative database's tree: the init container writes a new seed
+        for tree in "$REPLICATION_DIR"/databases/*/; do
+          [ -d "$tree" ] || continue
+          seed="$tree/bootstrap-seed.fdb"
+          if [ ! -f "$seed" ] || [ "$(ods_of "$seed")" -lt "$TARGET_ODS" ]; then
+            find "$tree" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+            echo "replication state of $(basename "$tree") discarded"
+          fi
+        done
         ;;
       replica)
         if [ -f "$DATABASE_PATH" ] && [ "$(ods_of "$DATABASE_PATH")" -lt "$TARGET_ODS" ]; then
@@ -86,6 +117,15 @@ restore)
           rm -f "$REPLICATION_DIR/bootstrap-seed.fdb" "$REPLICATION_DIR/bootstrap-seed.seq"
           echo "replica database discarded: seeded again from the primary when the instance starts"
         fi
+        for tree in "$REPLICATION_DIR"/databases/*/; do
+          [ -d "$tree" ] || continue
+          file=$(basename "$tree")
+          if [ -f "$DATA_DIR/$file" ] && [ "$(ods_of "$DATA_DIR/$file")" -lt "$TARGET_ODS" ]; then
+            rm -f "$DATA_DIR/$file"
+            find "$tree" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+            echo "replica copy of $file discarded: seeded again from the primary"
+          fi
+        done
         ;;
     esac
   fi

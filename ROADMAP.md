@@ -4,7 +4,7 @@ Inspired by [cloudnative-pg](https://github.com/cloudnative-pg/cloudnative-pg), 
 
 This document outlines the feature roadmap for upcoming releases, categorized by core operational domain.
 
-> **Status note (v0.204.0):** every item below is done; open work is in [TODO.md](TODO.md).
+> **Status note (v0.205.0):** every item below is done; open work is in [TODO.md](TODO.md).
 > Journal replication (still experimental, see TODO.md) works against the official
 > `firebirdsql/firebird` image (Firebird 4, 5 and the 6 snapshot). It covers replica re-seeding,
 > lag metrics, planned switchover, automatic failover with a primary Lease, and rolling updates with
@@ -203,6 +203,19 @@ This document outlines the feature roadmap for upcoming releases, categorized by
     - the init script's and the in-place promotion's order;
     - the controller: a diverged replica and a diverged declarative database re-seeded with the event, status and metrics, and an annotated one left alone.
   - The kind CI checks the failover's timeline (the root, then the promoted pod's) and that the replicas take it. A replica whose history is set to another lineage stops, and is re-seeded with the event and counter. It then follows the primary on its timeline.
+- [x] **A major upgrade converts the declarative databases** *(v0.205.0)*
+  - `major-upgrade.sh` converted the cluster database and the security database only, so a `FirebirdDatabase`'s file (or a file a `FirebirdRestore` wrote) stayed in the old on-disk structure, which the new major version cannot open. The v0.204.0 dry run found it and blocked on it.
+  - Every other database file directly in the data directory (`*.fdb`, at least a header page) is now converted as `data-<file>` on the primary and on every instance without replication: backed up with the old image, restored with the new one, the old file kept as `.major-upgrade/data-<file>.ods<old>.fdb`.
+  - A replicated declarative database (a tree under `replication/databases/<file>`) carries its replication sequence like the cluster database, and its tree is cleared, so the primary's init container writes a new seed. A replica discards its copies with their trees, and the segment puller seeds them again from the primary.
+  - A conversion interrupted after the old file was moved aside resumes from the converted file in the work directory.
+  - The dry run counts these files in each volume's conversion and space, not a replica's copies of the replicated ones, and names the replicated ones it seeds again. It no longer blocks on declarative databases.
+  - Tests: `major-upgrade.sh` run for real with `gbak`, `gstat` and the agent replaced, covering:
+    - the primary: every file converted, the replicated ones' sequence, the trees cleared;
+    - a replica: its database and replicated copies discarded, the rest converted;
+    - an instance without replication;
+    - the resume.
+
+    The dry-run plan with declarative, replicated and restored files is covered too. The kind CI's Firebird 5 to 6 upgrade adds a replicated `FirebirdDatabase`: the dry run lists it on the primary. After the upgrade it is in ODS 14 with its row, and a new row reaches the replica that was seeded again.
 - [x] **`kubectl firebird upgrade`: a major upgrade's dry run** *(v0.204.0)*
   - `kubectl firebird upgrade <cluster> --image <ref>` (`--major <n>` for a cluster with `spec.imageCatalogRef`) says beforehand what a Firebird version change will do. The operator's own path is unchanged.
   - The image check: a Job of the plugin's own runs both images with the operator's check script and reports each one's server version and on-disk structure (ODS). The result is a rolling update for the same major ODS, a refusal for an older one, and a major upgrade for a newer one. The Job is deleted once read, and a check the operator already decided for the same images is reused.
