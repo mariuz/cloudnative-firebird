@@ -306,7 +306,13 @@ jobs:
           kubectl apply -k /tmp/external-snapshotter/client/config/crd
           kubectl apply -k /tmp/external-snapshotter/deploy/kubernetes/snapshot-controller
           kubectl -n kube-system rollout status deployment/snapshot-controller --timeout=180s
-          /tmp/csi-driver-host-path/deploy/kubernetes-latest/deploy.sh > /tmp/csi-deploy.log 2>&1 || { tail -60 /tmp/csi-deploy.log; exit 1; }
+          # deploy.sh downloads each sidecar's RBAC rules with `curl --silent --location` and no
+          # --fail: an error page from raw.githubusercontent.com became rbac.yaml and failed
+          # kustomize ("mapping values are not allowed"). Its curl fails on HTTP errors and retries.
+          mkdir -p /tmp/csi-curl
+          printf '#!/bin/sh\nexec /usr/bin/curl --fail --retry 5 --retry-all-errors --retry-delay 3 "$@"\n' > /tmp/csi-curl/curl
+          chmod +x /tmp/csi-curl/curl
+          PATH=/tmp/csi-curl:$PATH /tmp/csi-driver-host-path/deploy/kubernetes-latest/deploy.sh > /tmp/csi-deploy.log 2>&1 || { tail -60 /tmp/csi-deploy.log; exit 1; }
           kubectl apply -f /tmp/csi-driver-host-path/examples/csi-storageclass.yaml -f /tmp/csi-driver-host-path/examples/csi-volumesnapshotclass.yaml
 
       - name: Enforce the baseline Pod Security Standard
