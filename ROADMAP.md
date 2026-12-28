@@ -4,7 +4,7 @@ Inspired by [cloudnative-pg](https://github.com/cloudnative-pg/cloudnative-pg), 
 
 This document outlines the feature roadmap for upcoming releases, categorized by core operational domain.
 
-> **Status note (v0.203.0):** every item below is done; open work is in [TODO.md](TODO.md).
+> **Status note (v0.204.0):** every item below is done; open work is in [TODO.md](TODO.md).
 > Journal replication (still experimental, see TODO.md) works against the official
 > `firebirdsql/firebird` image (Firebird 4, 5 and the 6 snapshot). It covers replica re-seeding,
 > lag metrics, planned switchover, automatic failover with a primary Lease, and rolling updates with
@@ -203,6 +203,24 @@ This document outlines the feature roadmap for upcoming releases, categorized by
     - the init script's and the in-place promotion's order;
     - the controller: a diverged replica and a diverged declarative database re-seeded with the event, status and metrics, and an annotated one left alone.
   - The kind CI checks the failover's timeline (the root, then the promoted pod's) and that the replicas take it. A replica whose history is set to another lineage stops, and is re-seeded with the event and counter. It then follows the primary on its timeline.
+- [x] **`kubectl firebird upgrade`: a major upgrade's dry run** *(v0.204.0)*
+  - `kubectl firebird upgrade <cluster> --image <ref>` (`--major <n>` for a cluster with `spec.imageCatalogRef`) says beforehand what a Firebird version change will do. The operator's own path is unchanged.
+  - The image check: a Job of the plugin's own runs both images with the operator's check script and reports each one's server version and on-disk structure (ODS). The result is a rolling update for the same major ODS, a refusal for an older one, and a major upgrade for a newer one. The Job is deleted once read, and a check the operator already decided for the same images is reused.
+  - For a major upgrade, it measures every instance volume (`kubectl exec`: the free space, each database's size, and what an earlier upgrade left in `.major-upgrade`). It lists what each volume converts: the database on the primary (on every instance without replication) and the security database. It shows the space each conversion needs (a gbak backup and the new file, while the old file stays), the time the cluster is offline (at the speed of the cluster's newest successful restore drill, else 20 MiB/s or `--rate`), the replicas seeded again, and the spec change.
+  - It blocks on:
+    - a volume without the space;
+    - a major upgrade still under way;
+    - a failed or refused check;
+    - declarative databases (`FirebirdDatabase`), which the major upgrade does not convert and Firebird 6 could not open afterwards.
+  - It warns about what the operator would wait for (a switchover, a fenced primary, paused reconciliation) and about volumes it could not measure.
+  - A dry run with something blocking exits 1. `--apply` makes the change (`spec.imageName` or `imageCatalogRef.major`) only when nothing blocks.
+  - Tests:
+    - the check script, paths and user, checked against the operator's;
+    - the check Job and how its pod is read (the facts, a failure, an image that cannot be pulled);
+    - the volume script, run against a directory;
+    - the conversion speed and the plan (replicated and standalone, each blocker and warning, compatible, refused and failed checks);
+    - the command (dry run, `--apply`, refusals, a timeout, a Job left by an earlier run, an image catalog).
+  - The kind CI's Firebird 6 run starts its 5 to 6 upgrade with the plugin. The dry run reports both versions, each volume and the estimate, and leaves the cluster and its check Job as they were. `--apply` then starts the upgrade.
 - [x] **Quorum-based failover: a synchronous standby not ready at the failover** *(v0.203.0; CloudNativePG `synchronous.failoverQuorum`)*
   - Only the attached synchronous standbys are sure to have every committed transaction; the asynchronous replicas apply the journal segment by segment, so the most advanced of them may lack the last commits. Until now a failover while no attached standby was ready elected such a replica and re-seeded the standby from it, losing those commits.
   - `replication.synchronous.failoverQuorum: true` holds that failover instead: a `FailoverHeld` warning naming the standbys it waits for and `status.failoverHeldSince`, until a standby is ready again (it is promoted without an election, its message saying the failover was held) or the primary recovers (`FailoverReleased`). Set back to false, the held failover elects a replica at once. Nothing holds without an attached standby (with `preferred`, one detached for being unavailable), nor on Firebird 4, which attaches none. Default false.
@@ -962,7 +980,7 @@ This document outlines the feature roadmap for upcoming releases, categorized by
 | **Managed Services** | `managed.services` (additional, disabledDefaultServices) | `managed.services` (rw / ro / r, patch / replace, disabling `ro`) | **v0.96.0 (Done)** |
 | **Image Catalogs** | `ImageCatalog` / `ClusterImageCatalog`, `imageCatalogRef` | `FirebirdImageCatalog` / `FirebirdClusterImageCatalog`, `imageCatalogRef` | **v0.95.0 (Done)** |
 | **Declarative Databases** | `Database` resource | `FirebirdDatabase` (clusters without replication) | **v0.94.0 (Done)** |
-| **kubectl Plugin** | `kubectl cnpg` (status, promote, restart, fencing, hibernate, maintenance, backup, pgbench, psql, logs, destroy, report) | `kubectl firebird` (status, promote, restart, fence, hibernate, maintenance, reseed, backup, backups, restore, bench, isql, logs, destroy, report) | **v0.93.0, v0.99.0, v0.102.0, v0.104.0 (Done)** |
+| **kubectl Plugin** | `kubectl cnpg` (status, promote, restart, fencing, hibernate, maintenance, backup, pgbench, psql, logs, destroy, report) | `kubectl firebird` (status, promote, restart, fence, hibernate, maintenance, reseed, backup, backups, restore, bench, isql, logs, destroy, report, upgrade) | **v0.93.0, v0.99.0, v0.102.0, v0.104.0 (Done)** |
 | **Volume Snapshots** | `method: volumeSnapshot` backups, bootstrap from `volumeSnapshots` | `type: volumeSnapshot` (online, nbackup lock), scheduled with retention, `bootstrap.recovery.volumeSnapshot` | **v0.92.0 (Done)** |
 | **Replica Clusters** | `replica` with `source` (object store or streaming) | `replica` following the source's journal archive in S3, promotion | **v0.91.0 (Done)** |
 | **Major Version Upgrade** | Offline `pg_upgrade` | Image check, offline `gbak` conversion per volume | **v0.89.0 (Done)** |

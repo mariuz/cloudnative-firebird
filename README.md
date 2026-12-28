@@ -131,7 +131,11 @@ leaves the cluster stopped: `kubectl logs job/<cluster>-major-upgrade-<n> -c bac
 `-c restore`) shows why, deleting the Job retries it, and setting `spec.imageName` back to the old
 image abandons the upgrade (`MajorUpgradeAbandoned`) as long as no volume was converted. Take a
 new base backup after a major upgrade: the journal archive's segments from before it cannot be
-replayed onto a database in the new ODS. The kind CI upgrades a replicated cluster with automatic
+replayed onto a database in the new ODS. `kubectl firebird upgrade` shows beforehand what an image change
+will do, the space each volume needs and how long the cluster will be offline, and blocks on what
+would stop it (see the kubectl Plugin). Declarative databases (`FirebirdDatabase`) are not
+converted: back them up with `gbak` and delete them before a major upgrade, and restore them
+afterwards. The kind CI upgrades a replicated cluster with automatic
 failover from Firebird 5 to the 6 snapshot and checks the data, a user, replication and the
 refusal to go back.
 
@@ -145,7 +149,7 @@ and the operator Deployment pinned to the release's image. One apply installs or
 # the latest release
 kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/latest/download/cloudnative-firebird.yaml
 # a release by version
-kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/download/v0.203.0/cloudnative-firebird-0.203.0.yaml
+kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/download/v0.204.0/cloudnative-firebird-0.204.0.yaml
 ```
 
 The manifest is built by `hack/release/bundle.sh` from `config/crds` and `config/deploy` (the
@@ -163,7 +167,7 @@ optional PodMonitor (`charts/cloudnative-firebird/values.yaml`). It is pushed to
 
 ```bash
 helm install cloudnative-firebird oci://ghcr.io/mariuz/charts/cloudnative-firebird \
-  --version 0.203.0 -n cloudnative-firebird-system --create-namespace
+  --version 0.204.0 -n cloudnative-firebird-system --create-namespace
 # from a checkout
 helm install cloudnative-firebird charts/cloudnative-firebird -n cloudnative-firebird-system --create-namespace
 ```
@@ -240,7 +244,7 @@ push to `main`:
 
 | Tag | What it is |
 |-----|------------|
-| `<version>` (e.g. `0.203.0`) | A release: the operator's version (`kubectl firebird version`, `PLUGIN_VERSION` in `operator/src/plugin/cli.ts`), published once, when the version first reaches `main`, together with the git tag `v<version>` and the GitHub Release carrying the install manifest. `config/deploy/deployment.yaml` pins it, so a checkout of a release deploys that release; `hack/release/version.sh` checks both agree (also a unit test), and that ROADMAP.md has an entry marked with the version: the GitHub Release's notes are that entry (`hack/release/notes.sh`), the image with its digest and the install commands (since v0.129.0). |
+| `<version>` (e.g. `0.204.0`) | A release: the operator's version (`kubectl firebird version`, `PLUGIN_VERSION` in `operator/src/plugin/cli.ts`), published once, when the version first reaches `main`, together with the git tag `v<version>` and the GitHub Release carrying the install manifest. `config/deploy/deployment.yaml` pins it, so a checkout of a release deploys that release; `hack/release/version.sh` checks both agree (also a unit test), and that ROADMAP.md has an entry marked with the version: the GitHub Release's notes are that entry (`hack/release/notes.sh`), the image with its digest and the install commands (since v0.129.0). |
 | `latest` | The current `main`, published on every push that passed CI. |
 | `sha-<commit>` | The build of one commit of `main`. |
 
@@ -385,6 +389,7 @@ kubectl plugin list | grep firebird
 | `kubectl firebird isql my-cluster [--replica\|--instance 1] [-- isql args]` | Runs `isql` in the `firebird` container (`kubectl exec`; `-it` from a terminal, so a script can be piped in) as SYSDBA, through the container's credentials. |
 | `kubectl firebird logs my-cluster [--instance 1] [--container c] [--tail n] [-f]` | The logs of every instance at once, each line prefixed with its pod (`kubectl logs -l ... --prefix`), or of one instance. The `firebird` container by default; `--container` takes a sidecar or init container (`replication-init`, `segment-server`, ...). Since v0.99.0. |
 | `kubectl firebird destroy my-cluster 2` | Deletes a replica's pod and volume; the operator creates a new volume and seeds it from the primary (the `reseed=volume` annotation, see Re-seeding a Replica). The primary, clusters without replication (the instance would come back empty) and hibernated clusters are refused. Since v0.99.0. |
+| `kubectl firebird upgrade my-cluster --image ref \| --major n [--apply] [--rate MiB/s] [--timeout s]` | A dry run of a Firebird version change, then `--apply` to make it (since v0.204.0). It runs the image check of its own in a Job (both images, the server version and the on-disk structure, ODS, of a database each creates) and says what the change does: a rolling update for the same major ODS, a refusal for an older one, and for a newer one the major upgrade. For a major upgrade it measures every instance volume (`kubectl exec`: the free space and the size of each database) and lists what each volume converts (the database on the primary, or on every instance without replication, and the security database) with the space it needs (a gbak backup and the new file, besides the old file kept), the time the cluster is offline (the conversion at the speed of the newest successful restore drill of the cluster, else 20 MiB/s or `--rate`), the replicas seeded again, and the spec change. It blocks on a volume without the space, a major upgrade still under way, a failed or refused check, and on declarative databases (`FirebirdDatabase`), which the major upgrade does not convert; it warns about what the operator would wait for (a switchover, a fenced primary, paused reconciliation) and about volumes it could not measure. A dry run exits 1 when something blocks; `--apply` then refuses. A cluster with `spec.imageCatalogRef` gives `--major` (`imageCatalogRef.major` changes to the catalog's entry), others `--image` (`spec.imageName`). |
 | `kubectl firebird report my-cluster [-o dir] [--operator-namespace ns] [--no-logs]` | Writes a support bundle to a new directory (`report-<cluster>-<time>` by default): the status report; `versions.txt` with the plugin's, the operator's and the Kubernetes server's versions and the images the instances run (since v0.132.0); the cluster, StatefulSet, pods, Services, PVCs, backups, schedules and databases as YAML; the cluster's events; every container's log of each instance; and the operator's log lines about the cluster (from `cloudnative-firebird-system` by default). Secrets are never read, literal credentials in environment variables (e.g. the default `masterkey`) are redacted and `managedFields` left out. What cannot be read (RBAC, a missing CRD) is listed in `errors.txt`. Since v0.99.0. |
 
 An instance is named by its pod name or its ordinal. Wrong arguments exit with 2 and API errors
@@ -396,6 +401,9 @@ status of the replicated cluster, runs `isql` on its primary and a replica, take
 fences and unfences a replica, runs a load test, opens and closes a maintenance window, lists the backups and
 restores one into a new file, reads the
 instances' logs, writes and checks a report, and destroys a replica (the volume re-creation step).
+The Firebird 6 run checks the major upgrade from Firebird 5 with `kubectl firebird upgrade`: the
+dry run's versions, volumes and estimate, the cluster unchanged and its check Job gone, then
+`--apply` starting the upgrade.
 
 ### Web Administration with fbadmin
 

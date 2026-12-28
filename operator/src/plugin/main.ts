@@ -10,7 +10,7 @@ import {
   setHeaderOptions,
   VersionApi,
 } from '@kubernetes/client-node';
-import { API_GROUP, API_VERSION, FirebirdBackup, FirebirdCluster, FirebirdDatabase, FirebirdScheduledBackup } from '../types';
+import { API_GROUP, API_VERSION, FirebirdBackup, FirebirdCluster, FirebirdDatabase, FirebirdImageCatalog, FirebirdScheduledBackup } from '../types';
 import { PluginApi, run } from './cli';
 
 /**
@@ -68,6 +68,13 @@ function kubeApi(kubeConfig: KubeConfig): PluginApi {
     createJob: async (namespace, body) => {
       await batch.createNamespacedJob({ namespace, body });
     },
+    deleteJob: async (namespace, name) => {
+      await batch.deleteNamespacedJob({ namespace, name, propagationPolicy: 'Background' });
+    },
+    getImageCatalog: async (kind, namespace, name) =>
+      (kind === 'FirebirdClusterImageCatalog'
+        ? await custom.getClusterCustomObject({ group: API_GROUP, version: API_VERSION, plural: 'firebirdclusterimagecatalogs', name })
+        : await custom.getNamespacedCustomObject({ ...crd(namespace, 'firebirdimagecatalogs'), name })) as FirebirdImageCatalog,
     createRestore: async (namespace, body) => {
       await custom.createNamespacedCustomObject({ ...crd(namespace, 'firebirdrestores'), body });
     },
@@ -109,6 +116,17 @@ export async function main(): Promise<void> {
         await mkdir(path);
       },
       writeFile: (path, content) => writeFile(path, content),
+      capture: (args) =>
+        new Promise((resolve) => {
+          const child = spawn(process.env.KUBECTL ?? 'kubectl', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+          let stdout = '';
+          let stderr = '';
+          child.stdout.on('data', (chunk) => (stdout += chunk));
+          child.stderr.on('data', (chunk) => (stderr += chunk));
+          child.on('error', (err) => resolve({ code: 1, stdout, stderr: `could not run kubectl: ${err.message}` }));
+          child.on('close', (status) => resolve({ code: status ?? 1, stdout, stderr }));
+        }),
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     },
     namespace,
   );

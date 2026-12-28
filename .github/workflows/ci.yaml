@@ -2566,9 +2566,29 @@ jobs:
           sql "$primary" "create table upgraded (id int primary key, s varchar(20)); commit; insert into upgraded values (1, 'before'); commit; create user upgrader password 'Upgr4de'; commit;"
           ods() { kubectl exec "$1" -c firebird -- gstat -h "$DB" | sed -n 's/^[[:space:]]*ODS version[[:space:]]*\([0-9.]*\).*/\1/p'; }
           [ "$(ods "$primary")" = 13.1 ]
-          # the new image goes through the check first, then a major upgrade: every instance stops,
-          # a Job per volume converts the databases, the instances start on Firebird 6
-          kubectl patch firebirdcluster mup --type merge -p '{"spec":{"imageName":"firebirdsql/firebird:6-snapshot"}}'
+          # the plugin's dry run: its own image check, each volume measured, nothing changed
+          (cd operator && npm run build >/dev/null)
+          chmod +x operator/dist/plugin/kubectl-firebird.js
+          mkdir -p /tmp/plugin-bin && ln -sf "$PWD/operator/dist/plugin/kubectl-firebird.js" /tmp/plugin-bin/kubectl-firebird
+          export PATH=/tmp/plugin-bin:$PATH
+          kubectl firebird upgrade mup --image firebirdsql/firebird:6-snapshot | tee /tmp/upgrade-plan.txt
+          grep -qE '^From: +firebirdsql/firebird:5 \(Firebird 5\.[0-9.]+, ODS 13\.1\)$' /tmp/upgrade-plan.txt
+          grep -qE '^To: +firebirdsql/firebird:6-snapshot \(Firebird 6\.[0-9.]+, ODS 14\.0\)$' /tmp/upgrade-plan.txt
+          grep -qE '^Outcome: +major upgrade' /tmp/upgrade-plan.txt
+          grep -qE "^$primary +primary +database [0-9.]+ [KMG]iB, security [0-9.]+ [KMG]iB +[0-9.]+ [KMG]iB +[0-9.]+ [KMGT]iB +ok$" /tmp/upgrade-plan.txt
+          grep -qE '^mup-[01] +replica +security [0-9.]+ [KMG]iB .* ok$' /tmp/upgrade-plan.txt
+          grep -qE '^Offline: +about [0-9]+m' /tmp/upgrade-plan.txt
+          grep -q '^Dry run only: --apply makes the change' /tmp/upgrade-plan.txt
+          if grep -q '^Blocking:' /tmp/upgrade-plan.txt; then exit 1; fi
+          [ "$(kubectl get firebirdcluster mup -o jsonpath={.spec.imageName})" = firebirdsql/firebird:5 ]
+          [ -z "$(kubectl get firebirdcluster mup -o jsonpath={.status.imageCheck})" ]
+          timeout 60 bash -c 'until [ -z "$(kubectl get jobs -l app.kubernetes.io/component=upgrade-check -o name)" ]; do sleep 2; done'
+          echo "the dry run checked both images and measured each volume without changing the cluster"
+          # --apply: the new image goes through the operator's check, then a major upgrade: every
+          # instance stops, a Job per volume converts the databases, the instances start on Firebird 6
+          kubectl firebird upgrade mup --image firebirdsql/firebird:6-snapshot --apply | tee /tmp/upgrade-apply.txt
+          grep -q '^Applied (spec.imageName: firebirdsql/firebird:5 -> firebirdsql/firebird:6-snapshot)' /tmp/upgrade-apply.txt
+          [ "$(kubectl get firebirdcluster mup -o jsonpath={.spec.imageName})" = firebirdsql/firebird:6-snapshot ]
           phase() { kubectl get firebirdcluster mup -o jsonpath='{.status.majorUpgrade.phase}'; }
           timeout 900 bash -c "until [ \"\$(kubectl get firebirdcluster mup -o jsonpath='{.status.majorUpgrade.phase}')\" = Completed ]; do sleep 5; done" \
             || { phase; echo; kubectl get firebirdcluster mup -o jsonpath='{.status}'; echo; kubectl get pods,jobs -l firebird.cloudnative-firebird.io/cluster=mup
