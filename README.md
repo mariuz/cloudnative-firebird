@@ -151,7 +151,7 @@ and the operator Deployment pinned to the release's image. One apply installs or
 # the latest release
 kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/latest/download/cloudnative-firebird.yaml
 # a release by version
-kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/download/v0.205.0/cloudnative-firebird-0.205.0.yaml
+kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/download/v0.206.0/cloudnative-firebird-0.206.0.yaml
 ```
 
 The manifest is built by `hack/release/bundle.sh` from `config/crds` and `config/deploy` (the
@@ -169,7 +169,7 @@ optional PodMonitor (`charts/cloudnative-firebird/values.yaml`). It is pushed to
 
 ```bash
 helm install cloudnative-firebird oci://ghcr.io/mariuz/charts/cloudnative-firebird \
-  --version 0.205.0 -n cloudnative-firebird-system --create-namespace
+  --version 0.206.0 -n cloudnative-firebird-system --create-namespace
 # from a checkout
 helm install cloudnative-firebird charts/cloudnative-firebird -n cloudnative-firebird-system --create-namespace
 ```
@@ -246,7 +246,7 @@ push to `main`:
 
 | Tag | What it is |
 |-----|------------|
-| `<version>` (e.g. `0.205.0`) | A release: the operator's version (`kubectl firebird version`, `PLUGIN_VERSION` in `operator/src/plugin/cli.ts`), published once, when the version first reaches `main`, together with the git tag `v<version>` and the GitHub Release carrying the install manifest. `config/deploy/deployment.yaml` pins it, so a checkout of a release deploys that release; `hack/release/version.sh` checks both agree (also a unit test), and that ROADMAP.md has an entry marked with the version: the GitHub Release's notes are that entry (`hack/release/notes.sh`), the image with its digest and the install commands (since v0.129.0). |
+| `<version>` (e.g. `0.206.0`) | A release: the operator's version (`kubectl firebird version`, `PLUGIN_VERSION` in `operator/src/plugin/cli.ts`), published once, when the version first reaches `main`, together with the git tag `v<version>` and the GitHub Release carrying the install manifest. `config/deploy/deployment.yaml` pins it, so a checkout of a release deploys that release; `hack/release/version.sh` checks both agree (also a unit test), and that ROADMAP.md has an entry marked with the version: the GitHub Release's notes are that entry (`hack/release/notes.sh`), the image with its digest and the install commands (since v0.129.0). |
 | `latest` | The current `main`, published on every push that passed CI. |
 | `sha-<commit>` | The build of one commit of `main`. |
 
@@ -328,6 +328,40 @@ to using any Secret of the namespace whose name is known (CloudNativePG document
 The built-in `edit` and `admin` roles already read and write the namespace's Secrets, so the
 aggregation gives their holders nothing new. Bind `cloudnative-firebird-editor` on its own only to
 whoever may read the namespace's Secrets.
+
+**Object stores a backup or restore names itself (v0.206.0).** A `FirebirdBackup`,
+`FirebirdScheduledBackup` or `FirebirdRestore` (including a restore's `pointInTime.journal*`) may
+use its own `s3`, `azureBlob` or `gcs` freely as long as it stays on the cluster's own stores:
+
+- the endpoint is one the cluster's spec uses for a store of the same kind (its backups, journal
+  archive, replica source or bootstrap). Without `endpoint` this is AWS for S3, the storage
+  account's Blob endpoint for Azure, and Google's API for GCS;
+- each Secret it names (`secretRef`, `sseCustomerKey`) is one those stores name too.
+
+The bucket, container and prefix may differ: the credentials decide where they may write.
+
+Anything else needs an opt-in on each Secret it names. Whoever may label a Secret may already read
+it:
+
+```bash
+kubectl label secret other-store-creds firebird.cloudnative-firebird.io/object-store-override=allowed
+```
+
+An override off the cluster's endpoints that names no Secret has no opt-in. Its requests would carry
+the pods' own credentials (workload identity) to that endpoint.
+
+The operator's `OBJECT_STORE_OVERRIDES` (chart value `objectStoreOverrides`) decides what happens
+to an override that is not allowed:
+
+- **`warn`, the default in v0.206.0 (a deprecation window).** The webhook admits the resource with a
+  warning. The operator runs it and records an `ObjectStoreOverride` warning event; a schedule also
+  shows the reason in `status.objectStoreOverride`.
+- **`refuse`.** The webhook denies the resource. The operator fails a backup or a restore. It
+  suspends a schedule's CronJob and its restore drills until the override is allowed; `spec.suspend`
+  stays the user's.
+
+A later release makes `refuse` the default. Label the Secrets of the overrides you keep before
+then.
 
 ### Create a Firebird Cluster
 

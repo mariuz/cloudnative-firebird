@@ -110,6 +110,8 @@ export const EventReason = {
   RestoreDrillSucceeded: 'RestoreDrillSucceeded',
   RestoreDrillFailed: 'RestoreDrillFailed',
   RestoreStarted: 'RestoreStarted',
+  /** A backup's, a schedule's or a restore's own object store off the cluster's (OBJECT_STORE_OVERRIDES) */
+  ObjectStoreOverride: 'ObjectStoreOverride',
   RestoreCompleted: 'RestoreCompleted',
   RestoreFailed: 'RestoreFailed',
   RecoveryStarted: 'RecoveryStarted',

@@ -136,6 +136,7 @@ describe('FirebirdBackupController restore drills', () => {
     };
     coreApi = {
       listNamespacedPod: vi.fn().mockImplementation(() => Promise.resolve({ items: pods })),
+      readNamespacedSecret: vi.fn().mockRejectedValue(Object.assign(new Error('not found'), { code: 404 })),
     };
     const coordinationApi = { readNamespacedLease: vi.fn().mockResolvedValue({ spec: { holderIdentity: 'test-cluster-1' } }) };
     const kubeConfig = new KubeConfig();
@@ -173,6 +174,8 @@ describe('FirebirdBackupController restore drills', () => {
   });
 
   it('starts a drill when one is due and records the next time', async () => {
+    // the cluster's own backups go to the same store: no ObjectStoreOverride warning
+    cluster = makeCluster({ backup: { enabled: true, s3: { ...s3, prefix: 'other/' } } } as Partial<FirebirdCluster['spec']>);
     await controller.reconcileScheduledBackup(makeScheduled({ s3 }));
     expect(batchApi.createNamespacedJob).toHaveBeenCalledTimes(1);
     const body = batchApi.createNamespacedJob.mock.calls[0][0].body as V1Job;

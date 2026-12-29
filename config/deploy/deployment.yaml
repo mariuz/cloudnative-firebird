@@ -39,7 +39,7 @@ spec:
         - name: operator
           # the release image of this version (.github/workflows/release.yaml): a checkout deploys its
           # own version, and an upgrade applies the new version's manifests (README, Upgrading the operator)
-          image: ghcr.io/mariuz/cloudnative-firebird:0.205.0
+          image: ghcr.io/mariuz/cloudnative-firebird:0.206.0
           imagePullPolicy: IfNotPresent
           ports:
             # /healthz, /readyz and the Prometheus /metrics
@@ -70,6 +70,11 @@ spec:
             # existing plain clusters get a SegmentTLS condition and a warning (docs/segment-tls.md)
             # - name: SEGMENT_TLS_REQUIRED
             #   value: "true"
+            # a backup's, a schedule's or a restore's own object store off the cluster's, with Secrets
+            # not labelled firebird.cloudnative-firebird.io/object-store-override=allowed: "warn"
+            # (the default, warnings and events) or "refuse" (README, "Write Access for Users")
+            # - name: OBJECT_STORE_OVERRIDES
+            #   value: refuse
             # the primary holds its Lease (a promotion mutex) in new clusters with automatic
             # failover: auto = on from Kubernetes 1.29 (native sidecars), true, false
             - name: PRIMARY_LEASE_DEFAULT

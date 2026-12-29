@@ -219,7 +219,8 @@ describe.each(implementations)('segment puller: $name', ({ available, command })
     // a promotion after segment 8, the last one it has: still the same data
     history = 'db-0-100 0\ndb-2-200 8\n';
     await waitFor(() => read('timeline') === history, 'the new history');
-    expect(out).toContain('timeline db-2-200 of the primary 127.0.0.1 (this replica follows it)\n');
+    // the puller writes the file, then says so: its line can reach the output a moment later
+    await waitFor(() => out.includes('timeline db-2-200 of the primary 127.0.0.1 (this replica follows it)\n'), 'the line about it');
     segments['mydb.fdb.journal-000000009'] = Buffer.from('nine');
     await waitFor(() => read('.last-pulled') === 'mydb.fdb.journal-000000009\n', 'the new timeline\'s segment');
     expect(existsSync(join(dir, 'diverged'))).toBe(false);

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { FirebirdBackupController } from '../src/controllers/backup.controller';
-import { KubeConfig, BatchV1Api, CoordinationV1Api, CustomObjectsApi, V1Job } from '@kubernetes/client-node';
+import { KubeConfig, BatchV1Api, CoordinationV1Api, CoreV1Api, CustomObjectsApi, V1Job } from '@kubernetes/client-node';
 import { FirebirdBackup, FirebirdScheduledBackup, FirebirdRestore, FirebirdCluster } from '../src/types';
 import { ValidationError } from '../src/utils/validation';
 import { EventRecorder } from '../src/utils/events';
@@ -14,6 +14,8 @@ describe('FirebirdBackupController', () => {
   let batchApi: Record<string, ReturnType<typeof vi.fn>>;
   let customApi: Record<string, ReturnType<typeof vi.fn>>;
   let coordinationApi: Record<string, ReturnType<typeof vi.fn>>;
+  let coreApi: Record<string, ReturnType<typeof vi.fn>>;
+  let secrets: Record<string, Record<string, string>>;
   let controller: FirebirdBackupController;
   let segment: ReturnType<typeof vi.fn>;
   let cluster: FirebirdCluster;
@@ -45,8 +47,15 @@ describe('FirebirdBackupController', () => {
       readNamespacedLease: vi.fn().mockResolvedValue({ spec: { holderIdentity: 'test-cluster-1' } }),
     };
 
+    // the namespace's Secrets, by name: their labels
+    secrets = {};
+    coreApi = {
+      readNamespacedSecret: vi.fn().mockImplementation(({ name }) =>
+        secrets[name] ? Promise.resolve({ metadata: { name, labels: secrets[name] } }) : Promise.reject(notFound)),
+    };
     const kubeConfig = new KubeConfig();
     vi.spyOn(kubeConfig, 'makeApiClient').mockImplementation((apiClass: unknown) => {
+      if (apiClass === CoreV1Api) return coreApi as unknown as CoreV1Api;
       if (apiClass === BatchV1Api) return batchApi as unknown as BatchV1Api;
       if (apiClass === CustomObjectsApi) return customApi as unknown as CustomObjectsApi;
       if (apiClass === CoordinationV1Api) return coordinationApi as unknown as CoordinationV1Api;

@@ -15,6 +15,7 @@ import { databaseName } from './resources';
 import { AdmissionRequest, AdmissionVerdict, AdmissionValidator } from './webhook';
 import { existingTargetMessage, restoreTargetExists, superuserPasswordFrom } from './restore-target';
 import { ownsSecret, passwordSecretRef } from './user-password';
+import { objectStoreOverrideFindings, objectStoreOverrideMessage, objectStoreOverridePolicy } from './object-store-overrides';
 
 /**
  * What the admission webhook checks (webhook.ts):
@@ -29,7 +30,10 @@ import { ownsSecret, passwordSecretRef } from './user-password';
  * - as warnings only (the objects may be created in any order, e.g. by one `kubectl apply` of a
  *   directory): a FirebirdCluster that does not exist (yet) or is hibernated, Secrets that do not
  *   exist (superuser, S3 credentials, a user's password and its key), a clone source that does
- *   not exist, a FirebirdBackup a restore waits for.
+ *   not exist, a FirebirdBackup a restore waits for;
+ * - a backup's, a schedule's or a restore's own object store off the cluster's stores, with
+ *   Secrets not labelled for it (object-store-overrides.ts): a warning, refused with
+ *   OBJECT_STORE_OVERRIDES=refuse.
  *
  * Updates are only checked when the spec changes: the operator's own updates (finalizers,
  * annotations) and deletions of objects that no longer validate are never held up.
@@ -165,6 +169,17 @@ export function createAdmissionValidator(lookups: AdmissionLookups): AdmissionVa
         if (!(await lookups.secret(namespace, name))) warnings.push(`Secret ${name} does not exist (yet) in namespace ${namespace}`);
       }
     };
+    // a store of the resource's own off the cluster's: warned about, or refused (OBJECT_STORE_OVERRIDES)
+    const overrideRefusal = async (spec: unknown, cluster: FirebirdCluster | undefined): Promise<string | undefined> => {
+      if (!cluster) return undefined;
+      const findings = await objectStoreOverrideFindings(spec, cluster, (name) => lookups.secret(namespace, name));
+      if (!findings.length) return undefined;
+      const policy = objectStoreOverridePolicy();
+      const text = objectStoreOverrideMessage(findings, policy);
+      if (policy === 'refuse') return text;
+      warnings.push(text);
+      return undefined;
+    };
     const clusterOf = async (clusterName: string): Promise<FirebirdCluster | undefined> => {
       const cluster = await lookups.cluster(namespace, clusterName);
       if (!cluster) warnings.push(`FirebirdCluster ${clusterName} does not exist (yet) in namespace ${namespace}`);
@@ -217,6 +232,8 @@ export function createAdmissionValidator(lookups: AdmissionLookups): AdmissionVa
           const snapshotRefusal = backup.spec.type === 'volumeSnapshot' && target ? volumeSnapshotRefusal(target) : undefined;
           if (snapshotRefusal) return { denied: snapshotRefusal, warnings };
           await secretWarnings(secretRefNames(backup.spec));
+          const backupOverride = await overrideRefusal(backup.spec, target);
+          if (backupOverride) return { denied: backupOverride, warnings };
           break;
         }
         case 'FirebirdScheduledBackup': {
@@ -227,6 +244,8 @@ export function createAdmissionValidator(lookups: AdmissionLookups): AdmissionVa
             (scheduled.spec as { type?: string }).type === 'volumeSnapshot' && scheduledTarget ? volumeSnapshotRefusal(scheduledTarget) : undefined;
           if (scheduledRefusal) return { denied: scheduledRefusal, warnings };
           await secretWarnings(secretRefNames(scheduled.spec));
+          const scheduledOverride = await overrideRefusal(scheduled.spec, scheduledTarget);
+          if (scheduledOverride) return { denied: scheduledOverride, warnings };
           break;
         }
         case 'FirebirdRestore': {
@@ -235,6 +254,8 @@ export function createAdmissionValidator(lookups: AdmissionLookups): AdmissionVa
           await secretWarnings(secretRefNames(restore.spec));
           const denied = await restoreRefusal(restore, namespace, lookups, clusterOf, warnings, request.operation === 'CREATE');
           if (denied) return { denied, warnings };
+          const restoreOverride = await overrideRefusal(restore.spec, await lookups.cluster(namespace, restore.spec.clusterName));
+          if (restoreOverride) return { denied: restoreOverride, warnings };
           break;
         }
         case 'FirebirdUser': {

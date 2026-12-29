@@ -24,6 +24,7 @@ cluster, in the namespace of your choice.
 | `webhook.enabled` | `true` | The validating admission webhook (off, the operator still validates when it reconciles) |
 | `segmentTLS.default`, `segmentTLS.migrate`, `segmentTLS.required` | `auto`, `""`, `false` | `SEGMENT_TLS_DEFAULT`, `SEGMENT_TLS_MIGRATE`, `SEGMENT_TLS_REQUIRED` (docs/segment-tls.md) |
 | `primaryLease.default`, `primaryLease.migrate` | `auto`, `""` | `PRIMARY_LEASE_DEFAULT`, `PRIMARY_LEASE_MIGRATE` |
+| `objectStoreOverrides` | `""` (`warn`) | `OBJECT_STORE_OVERRIDES`: `refuse` refuses a backup's, a schedule's or a restore's own object store off the cluster's, with Secrets not labelled for it (README, "Write Access for Users") |
 | `leaderElection` | `true` | Off: a single replica without the Lease |
 | `extraEnv` | `[]` | More environment variables of the operator container (e.g. `RESYNC_INTERVAL_SECONDS`) |
 | `resources` | 50m / 64Mi requests, 200m / 256Mi limits | The operator container's resources |

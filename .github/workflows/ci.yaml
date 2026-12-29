@@ -477,6 +477,33 @@ jobs:
           ); echo "$out"
           echo "$out" | grep -q 'Warning: Secret no-such-secret does not exist'
           echo "$out" | grep -q 'server dry run'
+          # a backup's own object store off the cluster's (it has none) is admitted with a warning
+          # (OBJECT_STORE_OVERRIDES=warn, the default), unless its Secret carries the opt-in label
+          kubectl create secret generic override-creds --from-literal=AWS_ACCESS_KEY_ID=x --from-literal=AWS_SECRET_ACCESS_KEY=y
+          override() {
+            kubectl apply --dry-run=server -f - 2>&1 <<'EOF'
+          apiVersion: firebird.cloudnative-firebird.io/v1
+          kind: FirebirdBackup
+          metadata:
+            name: webhook-override
+            namespace: default
+          spec:
+            clusterName: test-cluster
+            s3:
+              endpoint: https://elsewhere.example
+              bucket: theirs
+              secretRef:
+                name: override-creds
+          EOF
+          }
+          out=$(override); echo "$out"
+          echo "$out" | grep -q "Warning: spec.s3: endpoint https://elsewhere.example is not one of cluster test-cluster's stores, and Secret override-creds is not labelled firebird.cloudnative-firebird.io/object-store-override=allowed: allowed for now"
+          echo "$out" | grep -q 'server dry run'
+          kubectl label secret override-creds firebird.cloudnative-firebird.io/object-store-override=allowed
+          out=$(override); echo "$out"
+          if echo "$out" | grep -q 'object-store-override'; then echo "a labelled Secret still warned"; exit 1; fi
+          echo "$out" | grep -q 'server dry run'
+          kubectl delete secret override-creds
 
       - name: Verify the Firebird instance persists data on its PVC
         run: |

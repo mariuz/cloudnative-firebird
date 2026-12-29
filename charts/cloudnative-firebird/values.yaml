@@ -38,6 +38,11 @@ primaryLease:
   # move clusters pinned to the operator-moved Lease over at an upgrade: "pinned", or empty
   migrate: ""
 
+# a backup's, a schedule's or a restore's own object store off the cluster's, with Secrets not
+# labelled firebird.cloudnative-firebird.io/object-store-override=allowed: "warn" (empty, the
+# default: warnings and events) or "refuse" (OBJECT_STORE_OVERRIDES)
+objectStoreOverrides: ""
+
 # off: a single replica without the Lease (LEADER_ELECTION=false)
 leaderElection: true
 
