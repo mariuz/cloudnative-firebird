@@ -54,6 +54,9 @@ export const REPLICATION_SCRIPTS: Readonly<Record<string, string>> = Object.from
   ['init-instance.sh', 'init-databases.sh', 'enable-publication.sql'].map((name) => [name, readScript(name)]),
 );
 
+/** The fetch container of a physical backup's restore drill (its Job runs it inline, not from the ConfigMap) */
+export const NBACKUP_CHAIN_SCRIPT = readScript('nbackup-chain.sh');
+
 /** Scripts inlined into containers: the image check and major upgrade Jobs, the archive follower */
 export const UPGRADE_SCRIPTS: Readonly<Record<string, string>> = Object.fromEntries(
   ['image-check.sh', 'major-upgrade.sh', 'archive-follower.sh'].map((name) => [name, readScript(name)]),

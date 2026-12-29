@@ -65,8 +65,8 @@ spec:
                   message: a volumeSnapshot backup copies the primary's whole volume (no s3 or level)
                 - rule: "!has(self.database) || !has(self.type) || self.type != 'volumeSnapshot'"
                   message: a volumeSnapshot covers the whole volume, not one FirebirdDatabase (spec.database)
-                - rule: "!has(self.restoreDrill) || !has(self.type) || self.type == 'logical'"
-                  message: restore drills are supported for logical backups only
+                - rule: "!has(self.restoreDrill) || !has(self.type) || self.type != 'volumeSnapshot'"
+                  message: restore drills are supported for logical and physical backups only
               required:
                 - clusterName
                 - schedule
@@ -138,9 +138,10 @@ spec:
                   type: boolean
                 restoreDrill:
                   description: >-
-                    Restore the newest backup of the schedule on its own schedule, in a Job of its own (gbak -c into
-                    a scratch database with the embedded engine, then a full validation); the outcome is recorded in
-                    status.restoreDrill, as an event and as metrics. Logical backups to an object store or server-side.
+                    Restore the newest backup of the schedule on its own schedule, in a Job of its own (gbak -c, or
+                    nbackup -R of a physical backup with the files it builds on, into a scratch database with the
+                    embedded engine, then a full validation); the outcome is recorded in status.restoreDrill, as an
+                    event and as metrics. Logical and physical backups to an object store or server-side.
                   type: object
                   required: [schedule]
                   properties:
@@ -319,6 +320,11 @@ spec:
                         backup:
                           description: The restored backup file
                           type: string
+                        baseBackups:
+                          description: The files a physical backup of level 1 or 2 was restored on, from level 0 up
+                          type: array
+                          items:
+                            type: string
                         durationSeconds:
                           type: integer
                         restoredBytes:

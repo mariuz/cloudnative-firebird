@@ -46,6 +46,7 @@ import {
   buildRestoreDrillJob,
   buildRestoreJob,
   buildScheduledBackupCronJob,
+  NbackupChainHints,
   parseRestoreDrillOutcome,
   RESTORE_DRILL_LABEL,
   jobBackupType,
@@ -470,6 +471,30 @@ export class FirebirdBackupController {
   }
 
   /**
+   * Where the drill of a level 1 or 2 nbackup looks for the files it builds on first: the physical
+   * backups of the same database of the cluster, of a lower level, by schedule or on demand
+   */
+  private async nbackupChainHints(scheduled: FirebirdScheduledBackup, namespace: string): Promise<NbackupChainHints | undefined> {
+    const { clusterName, database, type, level = 0 } = scheduled.spec;
+    if (type !== 'physical' || level === 0) return undefined;
+    const list = async <T>(plural: string) =>
+      ((await this.customApi.listNamespacedCustomObject({ group: API_GROUP, version: API_VERSION, namespace, plural })) as { items?: T[] }).items ?? [];
+    const base = (spec: { clusterName: string; database?: string; type?: string; level?: number }) =>
+      spec.clusterName === clusterName && spec.database === database && spec.type === 'physical' && (spec.level ?? 0) < level;
+    const schedules = await list<FirebirdScheduledBackup>('firebirdscheduledbackups');
+    const backups = await list<FirebirdBackup>('firebirdbackups');
+    return {
+      series: [...schedules.filter((s) => base(s.spec)).map((s) => s.metadata.name), ...(database ? [] : [clusterName])],
+      files: backups
+        .filter((b) => base(b.spec) && b.status?.phase === 'Completed' && b.status.backupFileName && b.status.startTime)
+        .map((b) => ({ name: b.status!.backupFileName!, at: new Date(b.status!.startTime!).toISOString() }))
+        .sort((a, b) => b.at.localeCompare(a.at))
+        // the newest: a container's environment is not for hundreds of them
+        .slice(0, 100),
+    };
+  }
+
+  /**
    * Restore drills (spec.restoreDrill): records the outcome of the last drill's Job once it ended,
    * then starts the drill due since the last one, unless the schedule is suspended, the cluster
    * stopped, or a drill still runs. Times missed while the operator was down collapse into one.
@@ -495,13 +520,14 @@ export class FirebirdBackupController {
       const succeeded = (last.status?.conditions ?? []).some((c) => c.type === 'Complete' && c.status === 'True') && outcome?.ok === true;
       const time = new Date(last.status?.completionTime ?? (last.status?.conditions ?? []).find((c) => c.status === 'True')?.lastTransitionTime ?? now).toISOString();
       const message = succeeded
-        ? `${outcome!.backup} restored${outcome!.restoredBytes !== undefined ? ` (${outcome!.restoredBytes} bytes)` : ''} and validated${outcome!.durationSeconds !== undefined ? ` in ${outcome!.durationSeconds}s` : ''}`
+        ? `${outcome!.backup}${outcome!.baseBackups ? ` on ${outcome!.baseBackups.join(', ')}` : ''} restored${outcome!.restoredBytes !== undefined ? ` (${outcome!.restoredBytes} bytes)` : ''} and validated${outcome!.durationSeconds !== undefined ? ` in ${outcome!.durationSeconds}s` : ''}`
         : `${outcome?.backup ? `${outcome.backup}: ` : ''}${outcome?.reason ?? `the drill Job ${jobName} failed (see its logs)`}`;
       status.lastResult = {
         jobName,
         time,
         outcome: succeeded ? 'Succeeded' : 'Failed',
         ...(outcome?.backup ? { backup: outcome.backup } : {}),
+        ...(outcome?.baseBackups ? { baseBackups: outcome.baseBackups } : {}),
         ...(succeeded && outcome?.durationSeconds !== undefined ? { durationSeconds: outcome.durationSeconds } : {}),
         ...(succeeded && outcome?.restoredBytes !== undefined ? { restoredBytes: outcome.restoredBytes } : {}),
         message,
@@ -528,7 +554,7 @@ export class FirebirdBackupController {
         if (running) {
           log.info({ running: running.metadata?.name }, 'Restore drill skipped: the previous one is still running');
         } else {
-          const body = withInheritedMetadata(cluster, buildRestoreDrillJob(scheduled, cluster, due, await this.primaryPod(cluster)));
+          const body = withInheritedMetadata(cluster, buildRestoreDrillJob(scheduled, cluster, due, await this.primaryPod(cluster), await this.nbackupChainHints(scheduled, namespace)));
           try {
             await this.batchApi.createNamespacedJob({ namespace, body });
             log.info({ job: body.metadata!.name }, 'Restore drill started');

@@ -71,7 +71,47 @@ describe('restore drill Jobs', () => {
     expect(fetch.args![0]).toContain('/var/lib/firebird/data of the primary');
   });
 
+  it('fetches a physical backup with the files it builds on, and restores the chain', () => {
+    const job = buildRestoreDrillJob(makeScheduled({ s3, type: 'physical', level: 2 }), makeCluster(), at, 'test-cluster-1', {
+      series: ['weekly', 'test-cluster'],
+      files: [{ name: 'nbackup-l0-base.nbk', at: '2026-02-01T10:11:12.000Z' }],
+    });
+    const pod = job.spec!.template.spec!;
+    const fetch = pod.initContainers!.find((c) => c.name === 'fetch')!;
+    expect(fetch.args![0]).toMatch(/^set -eu\nlist_backups\(\) \{ .*objects list ''; \}\nget_backup\(\) \{ .*objects get "\$1" "\$2"; \}\n/);
+    const env = Object.fromEntries(fetch.env!.map((e) => [e.name, e.value]));
+    expect(env).toMatchObject({
+      SERIES: 'nightly',
+      LEVEL: '2',
+      WHERE: 's3://bkt/fb/',
+      SERIES_KNOWN: 'weekly test-cluster',
+      FILES_KNOWN: 'nbackup-l0-base.nbk@20260201T101112Z',
+    });
+    // the store's own environment is still there
+    expect(Object.values(env)).toContain('bkt');
+    const drill = pod.containers[0].args![0];
+    expect(drill).toContain('nbackup -R "$v" "/work/chain/0.nbk" "/work/chain/1.nbk" "/work/chain/2.nbk"');
+    expect(drill).toContain('gfix -replica none "$v"');
+    expect(drill).toContain('gfix -v -full');
+    expect(drill).not.toContain('gbak');
+    // a server-side one, level 0: from the primary
+    const server = buildRestoreDrillJob(makeScheduled({ type: 'physical' }), makeCluster(), at, 'test-cluster-1').spec!.template.spec!;
+    const copy = server.initContainers!.find((c) => c.name === 'fetch')!;
+    expect(copy.args![0]).toMatch(/backup-file get "\$1" "\$2"; \}/);
+    expect(copy.env!.map((e) => e.name)).toEqual(expect.arrayContaining(['SEGMENT_PORT', 'LEVEL']));
+    expect(server.containers[0].args![0]).toContain('nbackup -R "$v" "/work/chain/0.nbk" 2>&1');
+  });
+
   it('parses the outcome written to the termination log', () => {
+    expect(parseRestoreDrillOutcome('ok c.nbk 3 4096 a.nbk,b.nbk')).toEqual({
+      ok: true,
+      backup: 'c.nbk',
+      durationSeconds: 3,
+      restoredBytes: 4096,
+      baseBackups: ['a.nbk', 'b.nbk'],
+    });
+    // a level 0
+    expect(parseRestoreDrillOutcome('ok c.nbk 3 4096 ')).toEqual({ ok: true, backup: 'c.nbk', durationSeconds: 3, restoredBytes: 4096 });
     expect(parseRestoreDrillOutcome('ok backup-nightly-20260301T020000Z.fbk 12 4194304')).toEqual({
       ok: true,
       backup: 'backup-nightly-20260301T020000Z.fbk',
@@ -99,9 +139,9 @@ describe('restore drill validation', () => {
     expect(() => validateScheduledBackupSpec(makeScheduled({ type: 'logical', restoreDrill: { schedule: '0 4 * * 0' } }))).not.toThrow();
   });
 
-  it('refuses drills of physical and volume snapshot schedules', () => {
-    expect(() => validateScheduledBackupSpec(makeScheduled({ type: 'physical' }))).toThrow('logical backups only');
-    expect(() => validateScheduledBackupSpec(makeScheduled({ type: 'volumeSnapshot' }))).toThrow('logical backups only');
+  it('accepts drills of physical schedules, refuses those of volume snapshots', () => {
+    expect(() => validateScheduledBackupSpec(makeScheduled({ type: 'physical', level: 2 }))).not.toThrow();
+    expect(() => validateScheduledBackupSpec(makeScheduled({ type: 'volumeSnapshot' }))).toThrow('logical and physical backups only');
   });
 
   it('refuses a missing or invalid drill schedule', () => {
@@ -186,6 +226,55 @@ describe('FirebirdBackupController restore drills', () => {
       lastJobName: body.metadata!.name,
       lastScheduleTime: expect.any(String),
       nextScheduleTime: expect.any(String),
+    });
+  });
+
+  it("tells a physical drill the cluster's own backups of lower levels", async () => {
+    const physical = (name: string, spec: object) => ({ metadata: { name }, spec: { clusterName: 'test-cluster', type: 'physical', ...spec } });
+    const taken = (name: string, spec: object, phase = 'Completed') => ({
+      ...physical(name, spec),
+      status: { phase, backupFileName: `nbackup-l0-${name}.nbk`, startTime: '2026-02-01T10:11:12Z' },
+    });
+    customApi.listNamespacedCustomObject = vi.fn().mockImplementation(({ plural }) =>
+      Promise.resolve({
+        items:
+          plural === 'firebirdscheduledbackups'
+            ? [
+                physical('weekly', { level: 0 }),
+                physical('daily', { level: 1 }),
+                physical('sales', { level: 0, database: 'sales' }),
+                physical('theirs', { clusterName: 'other' }),
+                { metadata: { name: 'logical' }, spec: { clusterName: 'test-cluster' } },
+              ]
+            : [taken('base', {}), taken('broken', {}, 'Failed'), taken('higher', { level: 1 })],
+      }),
+    );
+    const env = async (spec: Partial<FirebirdScheduledBackup['spec']>) => {
+      batchApi.createNamespacedJob.mockClear();
+      await controller.reconcileScheduledBackup(makeScheduled({ type: 'physical', ...spec }));
+      const fetch = (batchApi.createNamespacedJob.mock.calls[0][0].body as V1Job).spec!.template.spec!.initContainers!.find((c) => c.name === 'fetch')!;
+      return Object.fromEntries(fetch.env!.map((e) => [e.name, e.value]));
+    };
+    expect(await env({ level: 1 })).toMatchObject({ SERIES_KNOWN: 'weekly test-cluster', FILES_KNOWN: 'nbackup-l0-base.nbk@20260201T101112Z' });
+    // a level 0 needs none: nothing is listed
+    customApi.listNamespacedCustomObject.mockClear();
+    expect(await env({})).toMatchObject({ LEVEL: '0', SERIES_KNOWN: '' });
+    expect(customApi.listNamespacedCustomObject).not.toHaveBeenCalled();
+  });
+
+  it('records the files a physical backup was restored on', async () => {
+    jobs = [finished('drill-nightly-202603010405', true)];
+    pods = [podWith('ok nbackup-l1-nightly-20260301T020000Z.nbk 3 4096 nbackup-l0-weekly-20260228T000000Z.nbk')];
+    await controller.reconcileScheduledBackup(
+      makeScheduled(
+        { type: 'physical', level: 1, restoreDrill: { schedule: '0 4 * * 0' } },
+        { restoreDrill: { lastScheduleTime: new Date().toISOString(), lastJobName: 'drill-nightly-202603010405' } },
+      ),
+    );
+    expect(drillStatus().lastResult).toMatchObject({
+      outcome: 'Succeeded',
+      baseBackups: ['nbackup-l0-weekly-20260228T000000Z.nbk'],
+      message: 'nbackup-l1-nightly-20260301T020000Z.nbk on nbackup-l0-weekly-20260228T000000Z.nbk restored (4096 bytes) and validated in 3s',
     });
   });
 

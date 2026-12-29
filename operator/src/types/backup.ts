@@ -287,7 +287,8 @@ export interface FirebirdScheduledBackupSpec {
    * Scheduled restore drills (since v0.199.0): at each time of its own schedule, the newest backup
    * of this schedule is fetched from where it is kept, restored into a scratch database and fully
    * validated, in a Job of its own with the embedded engine (the instances are not used); the
-   * outcome is recorded in status.restoreDrill, an event and a metric. Logical backups only.
+   * outcome is recorded in status.restoreDrill, an event and a metric. Logical backups, and since
+   * v0.207.0 physical ones: a level 1 or 2 with the files it builds on.
    */
   restoreDrill?: RestoreDrillConfiguration;
 }
@@ -307,6 +308,8 @@ export interface RestoreDrillResult {
   outcome: 'Succeeded' | 'Failed';
   /** The backup it restored (file or object name) */
   backup?: string;
+  /** The files a physical backup of level 1 or 2 was restored on, from level 0 up */
+  baseBackups?: string[];
   /** Seconds the restore and validation took */
   durationSeconds?: number;
   /** Size of the restored database */

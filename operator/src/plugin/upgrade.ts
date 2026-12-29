@@ -216,13 +216,14 @@ export function declarativeDatabases(databases: FirebirdDatabase[], cluster: str
 
 /**
  * The conversion speed in bytes per second, and where it comes from: --rate, else the newest
- * successful restore drill of the cluster (restored bytes over the drill's restore and
+ * successful restore drill of the cluster's logical backups (a gbak restore as the conversion's; a
+ * physical chain is only copied: restored bytes over the drill's restore and
  * validation), else DEFAULT_RATE_MIB
  */
 export function conversionRate(scheduled: FirebirdScheduledBackup[], cluster: string, rateMiB?: number): { bytesPerSecond: number; source: string } {
   if (rateMiB !== undefined) return { bytesPerSecond: rateMiB * 1048576, source: `--rate ${rateMiB} MiB/s` };
   const drills = scheduled
-    .filter((s) => s.spec.clusterName === cluster)
+    .filter((s) => s.spec.clusterName === cluster && (s.spec.type ?? 'logical') === 'logical')
     .map((s) => ({ schedule: s.metadata.name, result: s.status?.restoreDrill?.lastResult }))
     .filter((d) => d.result?.outcome === 'Succeeded' && (d.result.restoredBytes ?? 0) > 0 && (d.result.durationSeconds ?? 0) > 0)
     .sort((a, b) => new Date(b.result!.time).getTime() - new Date(a.result!.time).getTime());

@@ -124,10 +124,13 @@ Planned 2026-11-19, after the Rust agent (docs/rust-agent-roadmap.md) was done, 
   `gbak -c`, then `gfix -v -full`), and records the outcome in `status.restoreDrill`, as an event
   and as metrics.
 
-- [ ] **Restore drills of physical, PITR and volume snapshot backups**: restore the whole chain
-  (an `nbackup` chain, a PITR base with its journals up to a target, a volume snapshot) into a
-  short-lived single-instance cluster, run a check (`gfix -v -full`, row counts of chosen tables),
-  record it like the logical drills, and delete the cluster.
+- [x] **Restore drills of physical backups** (v0.207.0): the newest nbackup of a physical schedule
+  with the files it builds on (found by their GUIDs, whichever schedule or `FirebirdBackup` took
+  them), restored with `nbackup -R` and validated in a Job like the logical drills.
+- [ ] **Restore drills of point-in-time recovery and volume snapshots**: replay the archived
+  journal on the restored chain in the drill's Job, up to its newest segment; and restore the newest
+  snapshot of a `volumeSnapshot` schedule into a temporary PVC, validate its databases and delete
+  the PVC. For either, optionally compare the row counts of chosen tables.
 
 ## Users
 
