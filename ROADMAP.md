@@ -4,7 +4,7 @@ Inspired by [cloudnative-pg](https://github.com/cloudnative-pg/cloudnative-pg), 
 
 This document outlines the feature roadmap for upcoming releases, categorized by core operational domain.
 
-> **Status note (v0.206.0):** every item below is done; open work is in [TODO.md](TODO.md).
+> **Status note (v0.207.0):** every item below is done; open work is in [TODO.md](TODO.md).
 > Journal replication (still experimental, see TODO.md) works against the official
 > `firebirdsql/firebird` image (Firebird 4, 5 and the 6 snapshot). It covers replica re-seeding,
 > lag metrics, planned switchover, automatic failover with a primary Lease, and rolling updates with
@@ -203,6 +203,13 @@ This document outlines the feature roadmap for upcoming releases, categorized by
     - the init script's and the in-place promotion's order;
     - the controller: a diverged replica and a diverged declarative database re-seeded with the event, status and metrics, and an annotated one left alone.
   - The kind CI checks the failover's timeline (the root, then the promoted pod's) and that the replicas take it. A replica whose history is set to another lineage stops, and is re-seeded with the event and counter. It then follows the primary on its timeline.
+- [x] **Restore drills of physical backups** *(v0.207.0)*
+  - `restoreDrill` on a physical `FirebirdScheduledBackup` of any level (object store or server-side): the Job fetches the schedule's newest nbackup and, for a level 1 or 2, the files it builds on, restores the chain with `nbackup -R` into a scratch database, clears the replica mode of one taken on a replica, and validates it (`gfix -v -full`).
+  - The base of an increment is found by its GUID (`nbackup-chain.sh`): the one in the increment's header is compared with that of each candidate (its own header, or `gstat -h` for a level 0). It is not always the newest earlier file, since nbackup goes by the backup history of the instance it runs on. Candidates are the cluster's own first (its schedules' series, its completed `FirebirdBackup`s), then newest first, at most ten per level, none taken after the increment.
+  - `status.restoreDrill.lastResult.baseBackups` names the files used. A missing base fails the drill with its GUID.
+  - `kubectl firebird upgrade` estimates the conversion speed from logical drills only: a physical one copies pages, it is no `gbak` restore.
+  - Volume snapshot schedules are still refused; drills of those and of point-in-time recovery remain in TODO.md.
+  - Tests: the script against files of nbackup's layout (GUIDs, a chain across a failover, on-demand bases, a missing base), the Job, the controller's hints, and two CRD admission cases. A kind CI check drills a level 1 schedule on Azure Blob whose level 0 is a `FirebirdBackup`.
 - [x] **Object stores a backup or restore names itself need an opt-in** *(v0.206.0)*
   - A `FirebirdBackup`, `FirebirdScheduledBackup` or `FirebirdRestore` with its own `s3`, `azureBlob` or `gcs` (or a restore's `pointInTime.journal*`) sent the backup, and an Azure SAS token, an SSE-C key or a GCS access token from the Secrets it named, to the endpoint it named, with the cluster's service account, whoever wrote it (CloudNativePG #12010; documented since v0.195.0, README "Write Access for Users").
   - Such an override stays allowed on the cluster's own stores: an endpoint the cluster's spec uses for a store of the same kind (its backups, journal archive, replica source or bootstrap; without `endpoint`, AWS, the storage account's Blob endpoint or Google's API), with Secrets those stores name too. The bucket, container and prefix are free. Anything else needs the label `firebird.cloudnative-firebird.io/object-store-override: allowed` on each Secret it names; an override off the cluster's endpoints that names no Secret, whose requests would carry the pods' own credentials, has no opt-in.

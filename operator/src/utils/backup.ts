@@ -47,6 +47,7 @@ import {
 } from './resources';
 import {
   instanceHost,
+  NBACKUP_CHAIN_SCRIPT,
   OPERATOR_CONFIG_DIR,
   PRIMARY_KEY,
   replicationDirectories,
@@ -495,33 +496,52 @@ export function restoreDrillJobName(scheduledBackupName: string, at: Date): stri
 
 /**
  * The outcome a restore drill's container writes to its termination message:
- * "ok <backup> <seconds> <bytes>" or "failed <backup|-> <reason>"
+ * "ok <backup> <seconds> <bytes> [<base>,...]" (the files a level 1 or 2 nbackup was restored on)
+ * or "failed <backup|-> <reason>"
  */
 export function parseRestoreDrillOutcome(
   message: string | undefined,
-): { ok: boolean; backup?: string; durationSeconds?: number; restoredBytes?: number; reason?: string } | undefined {
+): { ok: boolean; backup?: string; durationSeconds?: number; restoredBytes?: number; baseBackups?: string[]; reason?: string } | undefined {
   const m = /^(ok|failed) (\S+)(?: (.*))?$/s.exec((message ?? '').trim());
   if (!m) return undefined;
   const backup = m[2] === '-' ? undefined : m[2];
   if (m[1] === 'failed') return { ok: false, backup, reason: m[3]?.trim() };
-  const [seconds, bytes] = (m[3] ?? '').split(' ').map(Number);
+  const [, , bases] = (m[3] ?? '').split(' ');
+  const [seconds, bytes] = (m[3] ?? '').split(' ').slice(0, 2).map(Number);
   return {
     ok: true,
     backup,
     ...(Number.isFinite(seconds) ? { durationSeconds: seconds } : {}),
     ...(Number.isFinite(bytes) ? { restoredBytes: bytes } : {}),
+    ...(bases ? { baseBackups: bases.split(',') } : {}),
   };
 }
 
+/** The nbackup files a level 1 or 2 drill looks for its bases in first: the cluster's own */
+export interface NbackupChainHints {
+  /** Series of the cluster's physical schedules: FirebirdScheduledBackup names, and the cluster's for spec.backup */
+  series: string[];
+  /** On-demand backups, whose names carry no time */
+  files: { name: string; at: string }[];
+}
+
 /**
- * The Job of one restore drill of a scheduled logical backup (spec.restoreDrill): the newest backup
- * of the schedule's series is fetched from where the schedule keeps it (its object store, or the
+ * The Job of one restore drill of a schedule (spec.restoreDrill): the newest backup of the
+ * schedule's series is fetched from where the schedule keeps it (its object store, or the
  * primary's data directory through its segment server), restored into a scratch database in this
  * pod with the embedded engine, fully validated (gfix -v -full prints nothing for a sound
- * database) and removed. The instances are only read from, for a backup kept on the server. The
- * outcome goes to the termination message (parseRestoreDrillOutcome); a drill is not retried.
+ * database) and removed. A physical backup of level 1 or 2 is fetched with the files it builds on,
+ * whichever schedule or FirebirdBackup took them (nbackup-chain.sh), and the whole chain restored.
+ * The instances are only read from, for a backup kept on the server. The outcome goes to the
+ * termination message (parseRestoreDrillOutcome); a drill is not retried.
  */
-export function buildRestoreDrillJob(scheduled: FirebirdScheduledBackup, cluster: FirebirdCluster, at: Date, primaryPod?: string): V1Job {
+export function buildRestoreDrillJob(
+  scheduled: FirebirdScheduledBackup,
+  cluster: FirebirdCluster,
+  at: Date,
+  primaryPod?: string,
+  chain: NbackupChainHints = { series: [], files: [] },
+): V1Job {
   const { name: sbName, namespace = 'default', uid } = scheduled.metadata;
   const spec = scheduled.spec;
   const image = clusterImage(cluster);
@@ -546,14 +566,28 @@ export function buildRestoreDrillJob(scheduled: FirebirdScheduledBackup, cluster
   const listFailed = (what: string) =>
     `{ printf 'failed - cannot list %s' ${shellQuote(what)} > /dev/termination-log; exit 1; }`;
   const fetched = `echo "restore drill: fetched $f ($(stat -c %s "${WORK_DIR}/$f") bytes)"`;
+  const physical = jobBackupType(spec.type) === 'physical';
+  const level = spec.level ?? 0;
+  const chainEnv: V1EnvVar[] = [
+    { name: 'SERIES', value: sbName },
+    { name: 'LEVEL', value: String(level) },
+    { name: 'WHERE', value: where },
+    { name: 'SERIES_KNOWN', value: chain.series.join(' ') },
+    { name: 'FILES_KNOWN', value: chain.files.map((f) => `${f.name}@${compactUtc(f.at)}`).join(' ') },
+  ];
+  const chainScript = (list: string, get: string) =>
+    `set -eu\nlist_backups() { ${list}; }\nget_backup() { ${get}; }\n${NBACKUP_CHAIN_SCRIPT}`;
   const fetch: V1Container = s3
     ? agentClientContainer(cluster, s3, {
         name: 'fetch',
         command: ['/bin/sh', '-c'],
         args: [
-          `set -eu; ${agentObjects.list(agentObjects.key(''))} > ${WORK_DIR}/all || ${listFailed(where)}; ${pick}` +
-            `${agentObjects.get('"$f"', `"${WORK_DIR}/$f"`)} || { printf 'failed %s cannot be downloaded' "$f" > /dev/termination-log; exit 1; }; ${fetched}`,
+          physical
+            ? chainScript(agentObjects.list(agentObjects.key('')), agentObjects.get('"$1"', '"$2"'))
+            : `set -eu; ${agentObjects.list(agentObjects.key(''))} > ${WORK_DIR}/all || ${listFailed(where)}; ${pick}` +
+              `${agentObjects.get('"$f"', `"${WORK_DIR}/$f"`)} || { printf 'failed %s cannot be downloaded' "$f" > /dev/termination-log; exit 1; }; ${fetched}`,
         ],
+        ...(physical ? { env: chainEnv } : {}),
         volumeMounts: [workMount, ...s3ClientMounts(s3)],
       })
     : {
@@ -561,21 +595,29 @@ export function buildRestoreDrillJob(scheduled: FirebirdScheduledBackup, cluster
         image,
         command: ['/bin/sh', '-c'],
         args: [
-          `set -eu; ${BACKUP_FILE} list > ${WORK_DIR}/all || ${listFailed(where)}; ${pick}` +
-            `${BACKUP_FILE} get "$f" "${WORK_DIR}/$f" || { printf 'failed %s cannot be copied' "$f" > /dev/termination-log; exit 1; }; ${fetched}`,
+          physical
+            ? chainScript(`${BACKUP_FILE} list`, `${BACKUP_FILE} get "$1" "$2"`)
+            : `set -eu; ${BACKUP_FILE} list > ${WORK_DIR}/all || ${listFailed(where)}; ${pick}` +
+              `${BACKUP_FILE} get "$f" "${WORK_DIR}/$f" || { printf 'failed %s cannot be copied' "$f" > /dev/termination-log; exit 1; }; ${fetched}`,
         ],
-        env: [...env, { name: 'SEGMENT_PORT', value: String(SEGMENT_PORT) }],
+        env: [...env, { name: 'SEGMENT_PORT', value: String(SEGMENT_PORT) }, ...(physical ? chainEnv : [])],
         volumeMounts: [workMount, configMount],
       };
+  // the chain, from level 0 up; one taken on a replica restores as a read-only replica
+  const files = Array.from({ length: level + 1 }, (_, i) => `"${WORK_DIR}/chain/${i}.nbk"`).join(' ');
+  const restoreChain =
+    `bases=$(cat ${WORK_DIR}/chain/names); ` +
+    `out=$(nbackup -R "$v" ${files} 2>&1) || { echo "$out"; fail "does not restore\${bases:+ on $bases}"; }; ` +
+    `gfix -replica none "$v" || fail "restored, but its replica mode cannot be cleared"; `;
   const drill =
     `set -u; f=$(cat ${WORK_DIR}/.name); v=${WORK_DIR}/drill.fdb; start=$(date +%s); ` +
     `fail() { printf 'failed %s %s' "$f" "$1" > /dev/termination-log; echo "restore drill: $f $1"; exit 1; }; ` +
-    `gbak -c "${WORK_DIR}/$f" "$v" || fail "does not restore"; ` +
+    (physical ? restoreChain : `gbak -c "${WORK_DIR}/$f" "$v" || fail "does not restore"; `) +
     `out=$(gfix -v -full "$v" 2>&1) || { echo "$out"; fail "does not validate"; }; ` +
     `if [ -n "$out" ]; then echo "$out"; fail "does not validate"; fi; ` +
-    `size=$(stat -c %s "$v"); rm -f "$v" "${WORK_DIR}/$f"; took=$(( $(date +%s) - start )); ` +
-    `printf 'ok %s %s %s' "$f" "$took" "$size" > /dev/termination-log; ` +
-    `echo "restore drill: $f restored ($size bytes) and validated in \${took}s"`;
+    `size=$(stat -c %s "$v"); rm -f "$v" ${physical ? files : `"${WORK_DIR}/$f"`}; took=$(( $(date +%s) - start )); ` +
+    `printf 'ok %s %s %s${physical ? ' %s' : ''}' "$f" "$took" "$size"${physical ? ' "$bases"' : ''} > /dev/termination-log; ` +
+    `echo "restore drill: $f${physical ? '${bases:+ on $bases}' : ''} restored ($size bytes) and validated in \${took}s"`;
   const podSpec = jobPodSpec(cluster, {
     restartPolicy: 'Never',
     initContainers: [fetch],

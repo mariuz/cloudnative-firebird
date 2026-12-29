@@ -749,8 +749,8 @@ export function validateScheduledBackupSpec(scheduledBackup: {
   validateBackupDatabase('spec', scheduledBackup.spec.type, scheduledBackup.spec.database);
   const drill = scheduledBackup.spec.restoreDrill;
   if (drill !== undefined) {
-    if ((scheduledBackup.spec.type ?? 'logical') !== 'logical') {
-      throw new ValidationError('spec.restoreDrill is supported for logical backups only');
+    if (scheduledBackup.spec.type === 'volumeSnapshot') {
+      throw new ValidationError('spec.restoreDrill is supported for logical and physical backups only');
     }
     if (typeof drill?.schedule !== 'string' || drill.schedule.trim() === '') {
       throw new ValidationError('spec.restoreDrill.schedule is required');

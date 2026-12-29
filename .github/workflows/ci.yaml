@@ -3177,6 +3177,36 @@ jobs:
           kubectl get events --field-selector involvedObject.kind=FirebirdScheduledBackup,involvedObject.name=objs-sched -o jsonpath='{range .items[*]}{.reason}{"\n"}{end}' | grep -qx RestoreDrillSucceeded
           kubectl patch firebirdscheduledbackup objs-sched --type json -p '[{"op":"remove","path":"/spec/restoreDrill"}]'
           echo "the restore drill restored and validated $(drill backup)"
+          # the drill of a physical schedule: a level 1 with the level 0 it builds on, which is a
+          # FirebirdBackup's (its name carries no time), found by its GUID
+          kubectl exec objs-0 -c firebird -- bash -c "echo \"insert into app values (4); commit;\" | isql -q localhost:$DB_DIR/mydb.fdb"
+          kubectl apply -f - <<EOF
+          apiVersion: firebird.cloudnative-firebird.io/v1
+          kind: FirebirdScheduledBackup
+          metadata:
+            name: objs-inc
+          spec:
+            clusterName: objs
+            schedule: "0 0 1 1 *"
+            type: physical
+            level: 1
+            azureBlob: { storageAccount: devstoreaccount1, container: fbk, prefix: physical, endpoint: "$AZURE_ENDPOINT", secretRef: { name: azure-credentials } }
+          EOF
+          timeout 120 bash -c 'until kubectl get cronjob sched-backup-objs-inc >/dev/null 2>&1; do sleep 3; done'
+          kubectl create job objs-inc-now --from=cronjob/sched-backup-objs-inc
+          kubectl wait job/objs-inc-now --for=condition=Complete --timeout=300s || { kubectl logs job/objs-inc-now --all-containers; exit 1; }
+          kubectl patch firebirdscheduledbackup objs-inc --type merge -p '{"spec":{"restoreDrill":{"schedule":"* * * * *"}}}'
+          inc() { kubectl get firebirdscheduledbackup objs-inc -o jsonpath="{.status.restoreDrill.lastResult.$1}"; }
+          timeout 420 bash -c 'until [ -n "$(kubectl get firebirdscheduledbackup objs-inc -o jsonpath="{.status.restoreDrill.lastResult.outcome}")" ]; do sleep 5; done' || {
+            kubectl get firebirdscheduledbackup objs-inc -o yaml; kubectl logs -l app.kubernetes.io/component=restore-drill --all-containers --tail=-1; exit 1; }
+          kubectl get firebirdscheduledbackup objs-inc -o jsonpath='{.status.restoreDrill}'; echo
+          kubectl logs job/"$(inc jobName)" --all-containers | tee /tmp/inc-drill.log
+          [ "$(inc outcome)" = Succeeded ]
+          grep -Eq '^nbackup-l1-objs-inc-[0-9]{8}T[0-9]{6}Z[.]nbk$' <<<"$(inc backup)"
+          [ "$(inc 'baseBackups[*]')" = nbackup-l0-objs-physical.nbk ]
+          # the GUIDs were read and compared, not left to nbackup -R
+          if grep -q 'cannot compare' /tmp/inc-drill.log; then exit 1; fi
+          kubectl patch firebirdscheduledbackup objs-inc --type json -p '[{"op":"remove","path":"/spec/restoreDrill"}]'
           # GCS: the logical backup, copied from Azurite through fake-gcs-server's JSON API
           azure <<'PY'
           import os, urllib.request

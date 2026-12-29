@@ -120,6 +120,10 @@ describe('kubectl firebird upgrade: the pieces', () => {
       'db',
     );
     expect(rate).toEqual({ bytesPerSecond: 10 * MiB, source: 'the restore drill of new (10.0 MiB/s)' });
+    // a physical drill copies pages: it says nothing about a gbak restore
+    const physical = schedule('chain', '2026-12-24T00:00:00Z', 1000 * MiB, 1);
+    physical.spec.type = 'physical';
+    expect(conversionRate([physical, schedule('new', '2026-12-20T00:00:00Z', 100 * MiB, 10)], 'db').bytesPerSecond).toBe(10 * MiB);
   });
 
   it('formats sizes and durations', () => {

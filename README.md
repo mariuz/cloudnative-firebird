@@ -151,7 +151,7 @@ and the operator Deployment pinned to the release's image. One apply installs or
 # the latest release
 kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/latest/download/cloudnative-firebird.yaml
 # a release by version
-kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/download/v0.206.0/cloudnative-firebird-0.206.0.yaml
+kubectl apply -f https://github.com/mariuz/cloudnative-firebird/releases/download/v0.207.0/cloudnative-firebird-0.207.0.yaml
 ```
 
 The manifest is built by `hack/release/bundle.sh` from `config/crds` and `config/deploy` (the
@@ -169,7 +169,7 @@ optional PodMonitor (`charts/cloudnative-firebird/values.yaml`). It is pushed to
 
 ```bash
 helm install cloudnative-firebird oci://ghcr.io/mariuz/charts/cloudnative-firebird \
-  --version 0.206.0 -n cloudnative-firebird-system --create-namespace
+  --version 0.207.0 -n cloudnative-firebird-system --create-namespace
 # from a checkout
 helm install cloudnative-firebird charts/cloudnative-firebird -n cloudnative-firebird-system --create-namespace
 ```
@@ -246,7 +246,7 @@ push to `main`:
 
 | Tag | What it is |
 |-----|------------|
-| `<version>` (e.g. `0.206.0`) | A release: the operator's version (`kubectl firebird version`, `PLUGIN_VERSION` in `operator/src/plugin/cli.ts`), published once, when the version first reaches `main`, together with the git tag `v<version>` and the GitHub Release carrying the install manifest. `config/deploy/deployment.yaml` pins it, so a checkout of a release deploys that release; `hack/release/version.sh` checks both agree (also a unit test), and that ROADMAP.md has an entry marked with the version: the GitHub Release's notes are that entry (`hack/release/notes.sh`), the image with its digest and the install commands (since v0.129.0). |
+| `<version>` (e.g. `0.207.0`) | A release: the operator's version (`kubectl firebird version`, `PLUGIN_VERSION` in `operator/src/plugin/cli.ts`), published once, when the version first reaches `main`, together with the git tag `v<version>` and the GitHub Release carrying the install manifest. `config/deploy/deployment.yaml` pins it, so a checkout of a release deploys that release; `hack/release/version.sh` checks both agree (also a unit test), and that ROADMAP.md has an entry marked with the version: the GitHub Release's notes are that entry (`hack/release/notes.sh`), the image with its digest and the install commands (since v0.129.0). |
 | `latest` | The current `main`, published on every push that passed CI. |
 | `sha-<commit>` | The build of one commit of `main`. |
 
@@ -1791,12 +1791,22 @@ spec:
 
 **Restore drills** (since v0.199.0). `verify` checks each backup as it is taken; a drill checks,
 later and on its own schedule, that what the schedule keeps still restores. `restoreDrill` on a
-logical `FirebirdScheduledBackup` (to an object store, or server-side) starts a Job at each time of
+logical or (since v0.207.0) physical `FirebirdScheduledBackup` (to an object store, or server-side) starts a Job at each time of
 its cron schedule: it takes the newest backup of the schedule's series
 (`backup-<schedule>-<timestamp>.fbk`), copies it into the Job's work volume (from the bucket, or
 from the primary through its segment server), restores it there with the embedded engine
 (`gbak -c`) and runs a full validation (`gfix -v -full`), then removes both. Nothing is restored on
 the instances; the work volume needs room for the backup and the restored database.
+
+The drill of a **physical** schedule restores the whole chain (`nbackup -R`): the newest
+`nbackup-l<level>-<schedule>-<timestamp>.nbk`, and for a level 1 or 2 the files it builds on,
+whichever schedule or `FirebirdBackup` took them. They have to be where the schedule keeps its own
+backups (the same bucket and prefix, or the data directory). The base is not simply the newest
+earlier file of the level below: `nbackup` takes it from the backup history of the instance it ran
+on, which differs after a failover. So the drill compares the GUIDs in the files, trying at most
+ten per level: the cluster's own first, then the newest. `status.restoreDrill.lastResult.baseBackups`
+names the files used. A drill that fails with `its level 0 base {...} is not in ...` means that the
+increments kept there cannot be restored.
 
 ```yaml
 apiVersion: firebird.cloudnative-firebird.io/v1
@@ -1819,8 +1829,8 @@ backup of the series, one that cannot be fetched, does not restore or does not v
 `firebird_restore_drill_last_outcome` and `firebird_restore_drill_last_success_timestamp_seconds`.
 A drill is skipped while the previous one runs, and none starts while the schedule is suspended or
 the cluster hibernated; a failed drill is not retried (the Job's `backoffLimit` is 0) and finished
-Jobs are deleted after a week. Physical, PITR and volume snapshot schedules are refused (CRD rule
-and webhook); drills of those remain in TODO.md.
+Jobs are deleted after a week. Volume snapshot schedules are refused (CRD rule and
+webhook); drills of those and of point-in-time recovery remain in TODO.md.
 
 The status of each resource follows its Job (`Running`/`Restoring`, then `Completed` or
 `Failed`); a backup reports its `location`. A restore always creates a **new database file**
